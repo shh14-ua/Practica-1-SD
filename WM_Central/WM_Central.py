@@ -104,6 +104,10 @@ class WMCentral:
         self.weather_alerts: Dict[str, Dict[str, Any]] = {}
         # Estado meteorológico actual de todas las estaciones (con o sin alerta) {ws_id: weather_info}
         self.weather_status: Dict[str, Dict[str, Any]] = {}
+        # Errores de acceso a OpenWeather reportados por WM_W {city_key: error_info}
+        self.weather_service_errors: Dict[str, Dict[str, Any]] = {}
+        # Estaciones que sufrieron fallo de integridad/descifrado y están pendientes de restauración
+        self._integrity_failed_ws: set = set()
 
         # Configuración de WM_Registry
         self.registry_db_path = os.getenv("WM_REGISTRY_DB", "registry.db")
@@ -516,17 +520,30 @@ class WMCentral:
             try:
                 with sqlite3.connect(self.registry_db_path, check_same_thread=False) as reg_db:
                     reg_db.row_factory = sqlite3.Row
-                    row = reg_db.execute(
-                        "SELECT credential, status FROM registry_stations WHERE id = ?", (clean_id,)
-                    ).fetchone()
+                    cols = {r[1] for r in reg_db.execute("PRAGMA table_info(registry_stations)")}
+                    if "expires_at" in cols:
+                        row = reg_db.execute(
+                            "SELECT credential, expires_at, status FROM registry_stations WHERE id = ?", (clean_id,)
+                        ).fetchone()
+                    else:
+                        row = reg_db.execute(
+                            "SELECT credential, NULL AS expires_at, status FROM registry_stations WHERE id = ?", (clean_id,)
+                        ).fetchone()
                     if row and row["status"] == "ACTIVE":
+                        exp = row["expires_at"]
+                        if exp:
+                            try:
+                                if datetime.now() > datetime.fromisoformat(exp):
+                                    return False
+                            except ValueError:
+                                pass
                         return hmac.compare_digest(row["credential"].encode("utf-8"), clean_cred.encode("utf-8"))
             except Exception:
                 pass
 
         # 2. Consulta vía API REST HTTPS a WM_Registry
         try:
-            import ssl, urllib.request
+            import urllib.request
             if not os.path.isfile(self.registry_ca):
                 raise FileNotFoundError(f"certificado del Registry no encontrado en {self.registry_ca}")
             # Validación completa del certificado (cadena y nombre de host)
@@ -627,12 +644,40 @@ class WMCentral:
         st.pop("interrupted_watering", None)
         st.pop("pending_weather_stop", None)
 
+    def handle_weather_error(self, city: str, error_code: str, detail: str = "", source_ip: str = ""):
+        """Registra o limpia un aviso de inaccesibilidad a OpenWeather enviado por WM_W
+        sin alterar ni cancelar las alertas climáticas ni el último clima real conocido."""
+        city_clean = (city or "").strip() or "general"
+        key = city_clean.lower()
+        with self.lock:
+            if error_code:
+                prev = self.weather_service_errors.get(key)
+                self.weather_service_errors[key] = {
+                    "city": city_clean,
+                    "error": error_code,
+                    "detail": detail or "Conexión con OpenWeather no disponible",
+                    "timestamp": datetime.now().strftime("%H:%M:%S"),
+                }
+                if not prev or prev.get("error") != error_code:
+                    msg = f"Imposible acceder al clima. Conexión con OpenWeather no disponible ({city_clean}: {detail or error_code})."
+                    self.log(msg)
+                    self.audit_event("WM_W", source_ip or "WM_W", "WEATHER_ERROR", msg)
+            else:
+                if key in self.weather_service_errors:
+                    self.weather_service_errors.pop(key, None)
+                    msg = f"Conexión con OpenWeather restaurada para {city_clean}."
+                    self.log(msg)
+                    self.audit_event("WM_W", source_ip or "WM_W", "WEATHER_RESTORED", msg)
+
     def handle_weather_alert(self, ws_id: str, city: str, temp: float, cond: str,
                              alert_active: bool, reason: str, source_ip: str = ""):
         """Procesa una notificación meteorológica de WM_W recibida a través de API_Central."""
         clean_id = ws_id.strip().upper()
         now_str = datetime.now().strftime("%H:%M:%S")
         with self.lock:
+            if city and city.strip().lower() in self.weather_service_errors:
+                self.weather_service_errors.pop(city.strip().lower(), None)
+                self.log(f"Conexión con OpenWeather restaurada para {city.strip()}.")
             prev_w = self.weather_status.get(clean_id)
             was_alert = clean_id in self.weather_alerts
 
@@ -968,12 +1013,20 @@ class WMCentral:
                     decrypted = decrypt_message(sym_key, raw_msg)
                     if decrypted is None:
                         err_msg = f"Imposible conectar con {station_id}. Mensajes no comprensibles (error de integridad o descifrado con clave simétrica)."
+                        with self.lock:
+                            self._integrity_failed_ws.add(station_id)
                         self.audit_event(
                             station_id, client_ip, "INTEGRITY_FAIL",
                             err_msg
                         )
                         self.log(err_msg, ws_id=station_id)
                         return "STATUS#KO#Fallo de integridad o clave invalida: Mensajes no comprensibles"
+                    with self.lock:
+                        if station_id in self._integrity_failed_ws:
+                            self._integrity_failed_ws.discard(station_id)
+                            rest_msg = f"Comunicación segura con {station_id} RESTAURADA: mensajes descifrados correctamente."
+                            self.log(rest_msg, ws_id=station_id)
+                            self.audit_event(station_id, client_ip, "CHANNEL_RESTORED", rest_msg)
                     raw_msg = decrypted
 
                 parts = raw_msg.strip().split("#")
@@ -1855,10 +1908,7 @@ class WMCentral:
             print("=" * 95 + "\n")
 
     # --------------------------------------------------------------------------
-    # INTERFAZ WEB EMBEBIDA EN TIEMPO REAL (HTML / SSE / REST)
-    # --------------------------------------------------------------------------
-    # --------------------------------------------------------------------------
-    # API_CENTRAL (REST): vistas, autenticación y validación
+    # API_CENTRAL (REST) E INTERFAZ WEB: vistas, autenticación y validación
     # --------------------------------------------------------------------------
     OPERATOR_ID_RE = re.compile(r"^[A-Z0-9_-]{1,32}$")
 
@@ -2052,6 +2102,7 @@ class WMCentral:
                                 "stations": st_list,
                                 "weather_alerts": central_self.weather_alerts,
                                 "weather_status": central_self.weather_status,
+                                "weather_errors": central_self.weather_service_errors,
                                 "logs": central_self.recent_logs[-25:],
                                 "audits": central_self.recent_audits[-25:],
                                 "timestamp": datetime.now().strftime("%H:%M:%S")
@@ -2082,6 +2133,7 @@ class WMCentral:
                             return self._send_json(200, {
                                 "weather_status": dict(central_self.weather_status),
                                 "weather_alerts": dict(central_self.weather_alerts),
+                                "weather_errors": dict(central_self.weather_service_errors),
                                 **central_self.weather_status
                             })
                         if res == "history" and len(parts) == 2:
@@ -2217,19 +2269,35 @@ class WMCentral:
                     "msg": "" if done else ("No se pudo bloquear la estación" if action == "block" else
                                             "No se pudo activar la estación (desconectada, revocada o no operativa)")})
 
+            def _weather_error_request(self):
+                code, msg = central_self._check_weather_token(self.headers)
+                if code:
+                    return self._send_json(code, {"status": "unauthorized" if code == 401 else "disabled", "msg": msg})
+                data, err = self._read_json()
+                if err:
+                    return self._send_json(400, {"status": "invalid", "msg": err})
+                city = str(data.get("city") or "").strip()[:80]
+                error_code = str(data.get("error") or "").strip()[:40]
+                detail = str(data.get("detail") or "").strip()[:200]
+                central_self.handle_weather_error(city=city, error_code=error_code, detail=detail,
+                                                  source_ip=self._client_ip())
+                return self._send_json(200, {"status": "ok"})
+
             def _dispatch(self, method: str):
                 try:
                     parts = self._path()
                     if parts == ["api", "action"] and method == "POST":
                         return self._action_request()
                     if parts[:2] == ["api", "weather"]:
+                        if parts == ["api", "weather", "error"] and method == "POST":
+                            return self._weather_error_request()
                         if parts == ["api", "weather", "alert"] and method == "POST":
                             return self._weather_request("POST", parts)
                         if len(parts) == 3 and method == "PUT":
                             return self._weather_request("PUT", parts)
                         if len(parts) == 4 and parts[3] == "alert" and method == "DELETE":
                             return self._weather_request("DELETE", parts)
-                    known = parts in (["api", "action"], ["api", "weather", "alert"]) or parts[:2] == ["api", "weather"]
+                    known = parts in (["api", "action"], ["api", "weather", "alert"], ["api", "weather", "error"]) or parts[:2] == ["api", "weather"]
                     return self._send_json(405 if known else 404, {
                         "status": "method_not_allowed" if known else "not_found",
                         "msg": "Método no permitido para este recurso" if known else "Recurso no encontrado"})

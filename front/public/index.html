@@ -692,6 +692,7 @@
         const stations = data.stations || [];
         const weatherAlerts = data.weather_alerts || {};
         const weatherStatus = data.weather_status || {};
+        const weatherErrors = data.weather_errors || {};
         const logs = data.logs || [];
         const audits = data.audits || [];
 
@@ -822,22 +823,25 @@
 
         // Mensajes y Alertas de WM_W
         const weatherMsgBox = document.getElementById('weatherMessagesBox');
-        const wmAudits = audits.filter(a => a.action === "WEATHER_ALERT" || a.action === "WEATHER_NORMAL");
+        const wmAudits = audits.filter(a => a.action === "WEATHER_ALERT" || a.action === "WEATHER_NORMAL" || a.action === "WEATHER_ERROR" || a.action === "WEATHER_RESTORED");
         const wmLogs = logs.filter(l => {
           const text = (l.message || l.msg || "").toUpperCase();
-          return text.includes("METEOROLÓGICA") || text.includes("CLIMA") || text.includes("WM_W");
+          return text.includes("METEOROLÓGICA") || text.includes("CLIMA") || text.includes("WM_W") || text.includes("OPENWEATHER");
         });
 
-        if (wmAudits.length === 0 && wmLogs.length === 0 && Object.keys(weatherAlerts).length === 0) {
+        if (wmAudits.length === 0 && wmLogs.length === 0 && Object.keys(weatherAlerts).length === 0 && Object.keys(weatherErrors).length === 0) {
           weatherMsgBox.innerHTML = `<div class="log-line" style="color: var(--text-muted);">Sin alertas ni notificaciones de WM_W registradas hasta el momento.</div>`;
         } else {
           const items = [];
+          Object.values(weatherErrors).forEach(we => {
+            items.push(`<div class="log-line log-err">⚠️ <strong>[OPENWEATHER NO DISPONIBLE - ${escapeHtml(we.city)}]</strong> Imposible acceder al clima. Conexión con OpenWeather no disponible (${escapeHtml(we.detail || we.error)}).</div>`);
+          });
           Object.entries(weatherAlerts).forEach(([wsId, w]) => {
             items.push(`<div class="log-line log-err">🚨 <strong>[ALERTA ACTIVA - ${escapeHtml(wsId)} (${escapeHtml(w.city)})]</strong> ${ Number(w.temp).toFixed(1) }ºC (${escapeHtml(w.condition)}) — ${escapeHtml(w.reason)}</div>`);
           });
           wmAudits.slice().reverse().forEach(a => {
-            const cls = a.action === "WEATHER_ALERT" ? "log-err" : "log-weather";
-            items.push(`<div class="log-line ${cls}"><span class="log-time">[${escapeHtml(a.timestamp)}]</span> <span class="log-ws">[${escapeHtml(a.entity)}]</span> <strong>${escapeHtml(a.action)}:</strong> ${escapeHtml(a.description)} (${escapeHtml(a.details || '')})</div>`);
+            const cls = (a.action === "WEATHER_ALERT" || a.action === "WEATHER_ERROR") ? "log-err" : "log-weather";
+            items.push(`<div class="log-line ${cls}"><span class="log-time">[${escapeHtml(a.timestamp)}]</span> <span class="log-ws">[${escapeHtml(a.entity)}]</span> <strong>${escapeHtml(a.action)}:</strong> ${escapeHtml(a.description)} ${a.details ? `(${escapeHtml(a.details)})` : ''}</div>`);
           });
           weatherMsgBox.innerHTML = items.join('');
         }
@@ -845,6 +849,11 @@
         // Errores y Avisos Relevantes de la Central
         const errorsBox = document.getElementById('errorsBox');
         const errorItems = [];
+
+        // 0. Fallos activos de acceso a OpenWeather reportados por WM_W
+        Object.values(weatherErrors).forEach(we => {
+          errorItems.push(`<div class="log-line log-err">🌧️ <strong>[WM_W / ${escapeHtml(we.city)}]</strong> Imposible acceder al clima. Conexión con OpenWeather no disponible (${escapeHtml(we.detail || we.error)}).</div>`);
+        });
 
         // 1. Estados anómalos actuales de estaciones
         stations.forEach(s => {
@@ -861,7 +870,7 @@
         });
 
         // 2. Eventos de error/denegación en logs y auditoría
-        const errKeywords = ["DENEGAD", "FUGA", "AVERÍA", "ERROR", "REVOCAD", "ALERTA", "DESCONECTAD", "RECHAZAD", "FALLO", "BLOQUEAD", "INTERRUMPID", "COMPRENSIBLE", "INTEGRIDAD"];
+        const errKeywords = ["DENEGAD", "FUGA", "AVERÍA", "ERROR", "REVOCAD", "ALERTA", "DESCONECTAD", "RECHAZAD", "FALLO", "BLOQUEAD", "INTERRUMPID", "COMPRENSIBLE", "INTEGRIDAD", "IMPOSIBLE", "OPENWEATHER"];
         logs.slice().reverse().forEach(l => {
           const text = l.message || l.msg || "";
           const upper = text.toUpperCase();

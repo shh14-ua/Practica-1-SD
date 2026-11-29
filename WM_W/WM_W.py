@@ -288,8 +288,10 @@ class WeatherControlOffice:
             text = self.OW_ERROR_TEXT.get(error, f"error de OpenWeather ({error})")
             self.log(f"Imposible acceder al clima. Conexión con OpenWeather no disponible (sin dato válido de OpenWeather para '{city}': {text}). "
                      f"Central conserva el último estado conocido.")
+            self._central_request("POST", "/api/weather/error", {"city": city, "error": error, "detail": text})
         elif not error and previous:
             self.log(f"OpenWeather vuelve a responder para '{city}'.")
+            self._central_request("POST", "/api/weather/error", {"city": city, "error": "", "detail": ""})
 
     # --------------------------------------------------------------------------
     # NOTIFICACIÓN A CENTRAL VÍA API_CENTRAL

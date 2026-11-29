@@ -13,7 +13,6 @@ Funcionalidades:
 import argparse
 import hmac
 import http.server
-import ipaddress
 import json
 import os
 import re
@@ -31,7 +30,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from common import safe_db_path
-from wm_crypto import generate_credential
+from wm_crypto import generate_credential, ensure_tls_certificate
 
 STATION_ID_RE = re.compile(r"^WS-\d{2,}$")
 
@@ -39,8 +38,9 @@ STATION_ID_RE = re.compile(r"^WS-\d{2,}$")
 class RegistryDatabase:
     """Gestor de persistencia en SQLite para el registro de estaciones."""
 
-    def __init__(self, db_path: str = "registry.db"):
+    def __init__(self, db_path: str = "registry.db", token_ttl: int = 3600):
         self.db_path = safe_db_path(db_path)
+        self.token_ttl = max(1, int(token_ttl))
         self.lock = threading.RLock()
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -54,20 +54,38 @@ class RegistryDatabase:
                     location TEXT NOT NULL,
                     credential TEXT NOT NULL,
                     registered_at TEXT NOT NULL,
+                    expires_at TEXT,
                     status TEXT NOT NULL
                 )
             """)
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(registry_stations)")}
+            if "expires_at" not in cols:
+                self.conn.execute("ALTER TABLE registry_stations ADD COLUMN expires_at TEXT")
+
+    def _new_expiry_iso(self) -> str:
+        from datetime import timedelta
+        return (datetime.now() + timedelta(seconds=self.token_ttl)).isoformat(timespec="seconds")
+
+    @staticmethod
+    def _is_expired(expires_at: Optional[str]) -> bool:
+        if not expires_at:
+            return False
+        try:
+            return datetime.now() > datetime.fromisoformat(expires_at)
+        except ValueError:
+            return False
 
     def register_station(self, ws_id: str, location: str, presented_credential: str = "",
                          admin: bool = False) -> Dict[str, Any]:
-        """Da de alta una estación nueva o renueva la credencial de una ya registrada.
-        - Estación nueva: se crea y se emite una credencial.
+        """Da de alta una estación nueva o renueva la credencial (token caducable) de una ya registrada.
+        - Estación nueva: se crea y se emite una credencial con fecha de caducidad (expires_at).
         - Estación existente: solo se renueva si se acredita con su credencial actual
-          (se emite una nueva y la anterior deja de ser válida). Sin ella se rechaza
-          sin modificar nada ("forbidden"), de modo que conocer el ID no basta.
+          (se emite una nueva con nueva caducidad y la anterior deja de ser válida). Sin ella se
+          rechaza sin modificar nada ("forbidden"), de modo que conocer el ID no basta.
         - admin=True (consola local del Registry): devuelve la credencial existente sin cambios."""
         clean_id = ws_id.strip().upper()
-        now = datetime.now().isoformat()
+        now = datetime.now().isoformat(timespec="seconds")
+        expires_at = self._new_expiry_iso()
         with self.lock, self.conn:
             row = self.conn.execute(
                 "SELECT * FROM registry_stations WHERE id = ?", (clean_id,)
@@ -76,14 +94,15 @@ class RegistryDatabase:
             if row:
                 if admin:
                     return {"id": clean_id, "location": row["location"], "credential": row["credential"],
-                            "created": False, "renewed": False, "registered_at": row["registered_at"]}
+                            "created": False, "renewed": False, "registered_at": row["registered_at"],
+                            "expires_at": row["expires_at"]}
                 if not presented_credential or not hmac.compare_digest(
                         row["credential"].encode("utf-8"), presented_credential.strip().encode("utf-8")):
                     return {"id": clean_id, "forbidden": True}
                 credential = generate_credential(prefix=f"CRED-{clean_id}")
                 self.conn.execute(
-                    "UPDATE registry_stations SET location = ?, credential = ?, status = 'ACTIVE' WHERE id = ?",
-                    (location, credential, clean_id)
+                    "UPDATE registry_stations SET location = ?, credential = ?, expires_at = ?, status = 'ACTIVE' WHERE id = ?",
+                    (location, credential, expires_at, clean_id)
                 )
                 return {
                     "id": clean_id,
@@ -91,14 +110,15 @@ class RegistryDatabase:
                     "credential": credential,
                     "created": False,
                     "renewed": True,
-                    "registered_at": row["registered_at"]
+                    "registered_at": row["registered_at"],
+                    "expires_at": expires_at
                 }
             else:
                 credential = generate_credential(prefix=f"CRED-{clean_id}")
                 self.conn.execute(
-                    "INSERT INTO registry_stations (id, location, credential, registered_at, status) "
-                    "VALUES (?, ?, ?, ?, 'ACTIVE')",
-                    (clean_id, location, credential, now)
+                    "INSERT INTO registry_stations (id, location, credential, registered_at, expires_at, status) "
+                    "VALUES (?, ?, ?, ?, ?, 'ACTIVE')",
+                    (clean_id, location, credential, now, expires_at)
                 )
                 return {
                     "id": clean_id,
@@ -106,7 +126,8 @@ class RegistryDatabase:
                     "credential": credential,
                     "created": True,
                     "renewed": False,
-                    "registered_at": now
+                    "registered_at": now,
+                    "expires_at": expires_at
                 }
 
     def unregister_station(self, ws_id: str, presented_credential: str = "", admin: bool = False) -> str:
@@ -134,6 +155,7 @@ class RegistryDatabase:
             ).fetchone()
             if row:
                 data = dict(row)
+                data["expired"] = self._is_expired(data.get("expires_at"))
                 if not include_credential:
                     data.pop("credential", None)
                 return data
@@ -142,12 +164,15 @@ class RegistryDatabase:
     def list_stations(self, include_credential: bool = False) -> list:
         with self.lock:
             rows = self.conn.execute(
-                "SELECT id, location, credential, registered_at, status FROM registry_stations ORDER BY id"
+                "SELECT id, location, credential, registered_at, expires_at, status FROM registry_stations ORDER BY id"
             ).fetchall()
-            result = [dict(r) for r in rows]
-            if not include_credential:
-                for r in result:
-                    r.pop("credential", None)
+            result = []
+            for r in rows:
+                item = dict(r)
+                item["expired"] = self._is_expired(item.get("expires_at"))
+                if not include_credential:
+                    item.pop("credential", None)
+                result.append(item)
             return result
 
     def verify_credential(self, ws_id: str, credential: str) -> bool:
@@ -155,9 +180,11 @@ class RegistryDatabase:
         clean_cred = credential.strip()
         with self.lock:
             row = self.conn.execute(
-                "SELECT credential, status FROM registry_stations WHERE id = ?", (clean_id,)
+                "SELECT credential, expires_at, status FROM registry_stations WHERE id = ?", (clean_id,)
             ).fetchone()
             if row and row["status"] == "ACTIVE" and clean_cred:
+                if self._is_expired(row["expires_at"]):
+                    return False
                 return hmac.compare_digest(row["credential"].encode("utf-8"), clean_cred.encode("utf-8"))
         return False
 
@@ -357,13 +384,15 @@ class WMRegistry:
 
     def __init__(self, port: int = 5500, db_path: str = "registry.db",
                  cert_file: Optional[str] = None, key_file: Optional[str] = None,
-                 san: Optional[list] = None):
+                 san: Optional[list] = None, token_ttl: Optional[int] = None):
         self.port = port
         # Nombres/IP que cubrirá el certificado (además de los locales por defecto).
         # Deben incluir el host/IP con el que los clientes contactan con el Registry.
         extra = [x.strip() for x in (san or []) if x and x.strip()]
         self.san_names = list(dict.fromkeys(list(self.DEFAULT_SAN) + extra))
-        self.db = RegistryDatabase(db_path)
+        default_ttl = int(os.getenv("WM_REGISTRY_TOKEN_TTL", "3600") or "3600")
+        self.token_ttl = token_ttl if token_ttl is not None else default_ttl
+        self.db = RegistryDatabase(db_path, token_ttl=self.token_ttl)
         self.running = True
 
         # Configuración SSL/TLS
@@ -376,38 +405,6 @@ class WMRegistry:
     def log(self, msg: str):
         print(f"[{time.strftime('%H:%M:%S')}] [WM_REGISTRY] {msg}", flush=True)
 
-    def _san_entries(self) -> list:
-        from cryptography import x509
-        entries = []
-        for name in self.san_names:
-            try:
-                entries.append(x509.IPAddress(ipaddress.ip_address(name)))
-            except ValueError:
-                entries.append(x509.DNSName(name))
-        return entries
-
-    def _cert_covers_san(self) -> bool:
-        """Comprueba que el certificado actual incluye todos los nombres/IP configurados."""
-        try:
-            from cryptography import x509
-            with open(self.cert_file, "rb") as f:
-                cert = x509.load_pem_x509_certificate(f.read())
-            ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-            present = {str(v) for v in ext.get_values_for_type(x509.DNSName)}
-            present |= {str(v) for v in ext.get_values_for_type(x509.IPAddress)}
-            return all(str(ipaddress.ip_address(n)) in present if self._is_ip(n) else n in present
-                       for n in self.san_names)
-        except Exception:
-            return False
-
-    @staticmethod
-    def _is_ip(name: str) -> bool:
-        try:
-            ipaddress.ip_address(name)
-            return True
-        except ValueError:
-            return False
-
     def _restrict_key_permissions(self):
         """Deja la clave privada legible y modificable solo por su propietario (0600)."""
         try:
@@ -418,77 +415,18 @@ class WMRegistry:
             self.log(f"Aviso: no se pudieron restringir los permisos de la clave privada ({exc}).")
 
     def _ensure_tls_certificates(self):
-        """Garantiza que existan un certificado X.509 y su clave privada RSA correspondiente.
-        Si la clave privada no existe (p. ej. ignorada en Git por seguridad) o no coincide con el
-        certificado, genera automáticamente un par autofirmado local con permisos restrictivos."""
-        cert_dir = os.path.dirname(os.path.abspath(self.cert_file))
-        os.makedirs(cert_dir, exist_ok=True)
-
-        need_gen = not (os.path.isfile(self.cert_file) and os.path.isfile(self.key_file))
-        if not need_gen:
-            try:
-                test_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                test_ctx.load_cert_chain(self.cert_file, self.key_file)
-            except Exception:
-                need_gen = True
-        if not need_gen and not self._cert_covers_san():
-            self.log("El certificado existente no cubre todos los nombres/IP solicitados (--san). Se regenera.")
-            need_gen = True
-
-        if not need_gen:
-            # Se reutiliza el par existente: la clave privada debe quedar igualmente con permisos 0600
-            self._restrict_key_permissions()
-            return
-
-        self.log("Generando par de claves RSA-2048 y certificado X.509 autofirmado para HTTPS...")
+        """Asegura el par certificado/clave RSA-2048 para HTTPS usando wm_crypto.ensure_tls_certificate."""
         try:
-            from datetime import timezone, timedelta
-            from cryptography import x509
-            from cryptography.x509.oid import NameOID
-            from cryptography.hazmat.primitives import hashes, serialization
-            from cryptography.hazmat.primitives.asymmetric import rsa
-            private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-            subject = issuer = x509.Name([
-                x509.NameAttribute(NameOID.COUNTRY_NAME, "ES"),
-                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "WaterManagement SD"),
-                x509.NameAttribute(NameOID.COMMON_NAME, "WM_Registry"),
-            ])
-            now_utc = datetime.now(timezone.utc)
-            cert = (
-                x509.CertificateBuilder()
-                .subject_name(subject)
-                .issuer_name(issuer)
-                .public_key(private_key.public_key())
-                .serial_number(x509.random_serial_number())
-                .not_valid_before(now_utc - timedelta(days=1))
-                .not_valid_after(now_utc + timedelta(days=3650))
-                .add_extension(
-                    x509.SubjectAlternativeName(self._san_entries()),
-                    critical=False,
-                )
-                .sign(private_key, hashes.SHA256())
+            generated = ensure_tls_certificate(
+                self.cert_file, self.key_file, "WM_Registry", self.san_names
             )
-
-            key_bytes = private_key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.TraditionalOpenSSL,
-                encryption_algorithm=serialization.NoEncryption(),
-            )
-            cert_bytes = cert.public_bytes(serialization.Encoding.PEM)
-
-            with open(self.key_file, "wb") as kf:
-                kf.write(key_bytes)
-            try:
-                os.chmod(self.key_file, 0o600)
-            except Exception:
-                pass
-
-            with open(self.cert_file, "wb") as cf:
-                cf.write(cert_bytes)
-
-            self.log(f"Certificado TLS y clave privada generados correctamente en {cert_dir} "
-                     f"(válido para: {', '.join(self.san_names)})")
-            self.log(f"Copie {self.cert_file} a los clientes (WM_WS_M y WM_Central) para que validen el Registry.")
+            if generated:
+                cert_dir = os.path.dirname(os.path.abspath(self.cert_file))
+                self.log(f"Certificado TLS y clave privada generados correctamente en {cert_dir} "
+                         f"(válido para: {', '.join(self.san_names)})")
+                self.log(f"Copie {self.cert_file} a los clientes (WM_WS_M y WM_Central) para que validen el Registry.")
+            else:
+                self._restrict_key_permissions()
         except Exception as gen_err:
             raise RuntimeError(
                 f"No se pudieron generar los certificados TLS para WM_Registry: {gen_err}"
@@ -547,13 +485,14 @@ class WMRegistry:
                     stations = self.db.list_stations(include_credential=True)
                     print(f"\n--- Estaciones registradas ({len(stations)}) ---")
                     for s in stations:
-                        print(f"  • ID: {s['id']:<8} | Ubicación: {s['location']:<20} | Credencial: {s['credential']} | Estado: {s['status']}")
+                        exp_str = f"Caduca: {s.get('expires_at') or '—'}" + (" [CADUCADO]" if s.get("expired") else "")
+                        print(f"  • ID: {s['id']:<8} | Ubicación: {s['location']:<20} | Credencial: {s['credential']} | {exp_str} | Estado: {s['status']}")
                     print()
                 elif cmd == "r" and len(parts) >= 2:
                     ws_id = parts[1].upper()
                     loc = " ".join(parts[2:]) if len(parts) > 2 else "Parque Central"
                     res = self.db.register_station(ws_id, loc, admin=True)
-                    print(f"[OK] Estación {ws_id} registrada. Credencial: {res['credential']}")
+                    print(f"[OK] Estación {ws_id} registrada. Credencial: {res['credential']} (Caduca: {res.get('expires_at') or '—'})")
                 elif cmd == "d" and len(parts) >= 2:
                     ws_id = parts[1].upper()
                     if self.db.unregister_station(ws_id, admin=True) == "deleted":
@@ -564,7 +503,7 @@ class WMRegistry:
                     ws_id = parts[1].upper()
                     st = self.db.get_station(ws_id, include_credential=True)
                     if st:
-                        print(f"Estación: {st['id']} | Ubicación: {st['location']} | Credencial: {st['credential']}")
+                        print(f"Estación: {st['id']} | Ubicación: {st['location']} | Credencial: {st['credential']} | Caduca: {st.get('expires_at') or '—'}")
                     else:
                         print(f"Estación {ws_id} no encontrada.")
                 elif cmd == "q":
@@ -585,10 +524,12 @@ def main():
     parser.add_argument("--san", default=os.getenv("WM_REGISTRY_SAN", ""),
                         help="Nombres DNS/IP adicionales del certificado separados por comas "
                              "(ej: 192.168.1.20,registry.miapp.com). También: $WM_REGISTRY_SAN")
+    parser.add_argument("--token-ttl", type=int, default=None,
+                        help="Tiempo de validez en segundos de las credenciales/tokens emitidos (por defecto 3600 o $WM_REGISTRY_TOKEN_TTL)")
     args = parser.parse_args()
 
     registry = WMRegistry(port=args.port, db_path=args.db, cert_file=args.cert, key_file=args.key,
-                          san=args.san.split(","))
+                          san=args.san.split(","), token_ttl=args.token_ttl)
 
     # Iniciar servidor HTTPS en un hilo
     server_thread = threading.Thread(target=registry.run_server, daemon=True)

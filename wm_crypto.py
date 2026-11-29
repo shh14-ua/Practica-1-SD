@@ -166,83 +166,12 @@ def open_kafka_message(key_str: str, message, kind: str, ws_id: str) -> Tuple[Op
 
 
 def key_fingerprint(key_str: str) -> str:
-    """Huella SHA-256 de una clave (permite asociar datos a una clave sin almacenarla)."""
+    """Devuelve la huella SHA-256 de una clave para identificarla sin guardarla en claro."""
     return hashlib.sha256(key_str.encode("ascii")).hexdigest()
 
 
 # ==============================================================================
-# 3. GENERACIÓN DE CERTIFICADOS SSL AUTO-FIRMADOS PARA HTTPS
-# ==============================================================================
-
-def ensure_ssl_certificates(cert_dir: str) -> Tuple[str, str]:
-    """
-    Asegura la existencia de un par de certificado y clave privada SSL en el directorio cert_dir.
-    Si no existen, los genera automáticamente para permitir conexiones HTTPS seguras.
-    Devuelve (ruta_cert, ruta_key).
-    """
-    os.makedirs(cert_dir, exist_ok=True)
-    cert_path = os.path.join(cert_dir, "registry_cert.pem")
-    key_path = os.path.join(cert_dir, "registry_key.pem")
-
-    if os.path.isfile(cert_path) and os.path.isfile(key_path):
-        return cert_path, key_path
-
-    # Intentamos generarlo con openssl si está instalado
-    try:
-        import subprocess
-        cmd = [
-            "openssl", "req", "-x509", "-newkey", "rsa:2048",
-            "-keyout", key_path, "-out", cert_path,
-            "-days", "365", "-nodes",
-            "-subj", "/CN=WM_Registry/O=WaterManagement/C=ES"
-        ]
-        ret = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if ret.returncode == 0 and os.path.isfile(cert_path):
-            return cert_path, key_path
-    except Exception:
-        pass
-
-    # Si openssl no está en PATH o falló, podemos usar cryptography x509 si existe
-    if _HAS_CRYPTOGRAPHY:
-        try:
-            import datetime
-            from cryptography import x509
-            from cryptography.x509.oid import NameOID
-            from cryptography.hazmat.primitives import hashes, serialization
-            from cryptography.hazmat.primitives.asymmetric import rsa
-
-            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-            subject = issuer = x509.Name([
-                x509.NameAttribute(NameOID.COMMON_NAME, "WM_Registry"),
-                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "WaterManagement"),
-            ])
-            cert = (
-                x509.CertificateBuilder()
-                .subject_name(subject)
-                .issuer_name(issuer)
-                .public_key(key.public_key())
-                .serial_number(x509.random_serial_number())
-                .not_valid_before(datetime.datetime.now(datetime.timezone.utc))
-                .not_valid_after(datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365))
-                .sign(key, hashes.SHA256())
-            )
-            with open(key_path, "wb") as f:
-                f.write(key.private_bytes(
-                    encoding=serialization.Encoding.PEM,
-                    format=serialization.PrivateFormat.TraditionalOpenSSL,
-                    encryption_algorithm=serialization.NoEncryption()
-                ))
-            with open(cert_path, "wb") as f:
-                f.write(cert.public_bytes(serialization.Encoding.PEM))
-            return cert_path, key_path
-        except Exception:
-            pass
-
-    return cert_path, key_path
-
-
-# ==============================================================================
-# 4. CERTIFICADO TLS CON NOMBRES SAN (CANAL SEGURO WM_CENTRAL <-> WM_WS_M)
+# 3. CERTIFICADO TLS CON NOMBRES SAN (CANAL SEGURO TLS / HTTPS)
 # ==============================================================================
 
 def _is_ip_address(name: str) -> bool:
