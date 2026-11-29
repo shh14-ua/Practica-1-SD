@@ -760,8 +760,13 @@ def main():
         sys.exit(1)
 
     try:
-        kafka_bootstrap = raw[0]
-        monitor_addr = raw[1]
+        from common import parse_host_port_pair
+        k_host, k_port, next_idx = parse_host_port_pair(raw, 0)
+        if next_idx >= len(raw):
+            raise ValueError("Falta la dirección del Monitor (ej: localhost:6001)")
+        m_host, m_port, _ = parse_host_port_pair(raw, next_idx)
+        kafka_bootstrap = f"{k_host}:{k_port}"
+        monitor_addr = f"{m_host}:{m_port}"
     except Exception as e:
         print(f"Error procesando argumentos: {e}")
         sys.exit(1)

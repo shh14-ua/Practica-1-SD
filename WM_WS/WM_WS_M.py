@@ -572,9 +572,13 @@ def main():
         sys.exit(1)
 
     try:
+        from common import parse_host_port_pair
         engine_port = int(raw[0])
-        central_addr = raw[1]
-        ws_id = raw[2]
+        c_host, c_port, next_idx = parse_host_port_pair(raw, 1)
+        if next_idx >= len(raw):
+            raise ValueError("Falta el identificador de la estación (ej: WS-01)")
+        central_addr = f"{c_host}:{c_port}"
+        ws_id = raw[next_idx]
     except Exception as e:
         print(f"Error parseando argumentos: {e}")
         sys.exit(1)

@@ -308,8 +308,12 @@ def main():
         sys.exit(1)
 
     try:
-        kafka_bootstrap = raw[0]
-        op_id = raw[1]
+        from common import parse_host_port_pair
+        k_host, k_port, next_idx = parse_host_port_pair(raw, 0)
+        if next_idx >= len(raw):
+            raise ValueError("Falta el identificador del operario (ej: FO-01)")
+        kafka_bootstrap = f"{k_host}:{k_port}"
+        op_id = raw[next_idx]
     except Exception as e:
         print(f"Error procesando argumentos: {e}")
         sys.exit(1)

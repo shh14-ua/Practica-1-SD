@@ -134,7 +134,7 @@ class WMCentral:
 
         # Inicialización de Kafka
         print(f"[CENTRAL] Configurando tópicos de Kafka en {self.kafka_bootstrap}...")
-        ensure_topics(self.kafka_bootstrap)
+        ensure_topics(self.kafka_bootstrap, max_retries=2, delay=0.5)
         self.producer = make_producer(self.kafka_bootstrap)
 
     # --------------------------------------------------------------------------
@@ -1022,6 +1022,12 @@ class WMCentral:
                         self._evt_seq.pop(st_id, None)  # los eventos con la clave anterior dejan de valer
 
                         station_id = st_id
+                        old_sock = self.station_sockets.get(st_id)
+                        if old_sock is not None and old_sock is not conn:
+                            try:
+                                old_sock.close()
+                            except OSError:
+                                pass
                         self.station_sockets[st_id] = conn
 
                         if st_id not in self.stations:
@@ -1050,6 +1056,11 @@ class WMCentral:
 
                         self._last_cred_fp[st_id] = cred_fp
                         self._station_ip[st_id] = client_ip
+                        # La credencial acaba de ser verificada contra WM_Registry: reflejar alta de inmediato
+                        self.registry_registered[st_id] = True
+                        if self.registry_available is None:
+                            self.registry_available = True
+                            self.registry_checked_at = datetime.now().strftime("%H:%M:%S")
                         if st.pop("keys_revoked", False):
                             # Nueva autenticación tras revocación: nuevas claves y vuelta al servicio,
                             # salvo que ya estuviera fuera de servicio por otro motivo.
