@@ -854,7 +854,11 @@ class WMCentral:
             return
         inner, reason = open_kafka_message(key, message, KAFKA_KIND_EVENT, ws_id)
         if inner is None:
-            self._audit_kafka_reject(ws_id, reason, f"Evento Kafka de {ws_id} rechazado: {reason}.")
+            if reason in ("CLAVE_O_INTEGRIDAD", "NO_CIFRADO", "FORMATO"):
+                desc = f"Imposible conectar con {ws_id}. Mensajes no comprensibles en Kafka ({reason})."
+            else:
+                desc = f"Evento Kafka de {ws_id} rechazado: {reason}."
+            self._audit_kafka_reject(ws_id, reason, desc)
             return
         seq = inner["seq"]
         if seq <= self._evt_seq.get(ws_id, 0):
@@ -963,11 +967,13 @@ class WMCentral:
 
                     decrypted = decrypt_message(sym_key, raw_msg)
                     if decrypted is None:
+                        err_msg = f"Imposible conectar con {station_id}. Mensajes no comprensibles (error de integridad o descifrado con clave simétrica)."
                         self.audit_event(
                             station_id, client_ip, "INTEGRITY_FAIL",
-                            f"Error de integridad o descifrado en mensaje recibido de {station_id}."
+                            err_msg
                         )
-                        return "STATUS#KO#Fallo de integridad o clave invalida"
+                        self.log(err_msg, ws_id=station_id)
+                        return "STATUS#KO#Fallo de integridad o clave invalida: Mensajes no comprensibles"
                     raw_msg = decrypted
 
                 parts = raw_msg.strip().split("#")

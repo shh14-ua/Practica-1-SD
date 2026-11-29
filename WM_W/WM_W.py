@@ -35,7 +35,8 @@ DEFAULT_OPENWEATHER_URL = "https://api.openweathermap.org/data/2.5/weather"
 
 class WeatherControlOffice:
     def __init__(self, central_api_url: str, cities_file: str = "ciudades.json",
-                 api_key: Optional[str] = None, interval: float = 4.0, weather_token: Optional[str] = None):
+                 api_key: Optional[str] = None, interval: float = 4.0, weather_token: Optional[str] = None,
+                 key_file: str = "api_key.txt"):
         self.central_api_url = central_api_url.rstrip("/")
         # Secreto compartido con Central para autenticar las notificaciones (nunca en el repositorio)
         self.weather_token = (weather_token if weather_token is not None
@@ -43,7 +44,8 @@ class WeatherControlOffice:
         self.central_ok: Optional[bool] = None
         self.central_ok_by_ws: Dict[str, bool] = {}
         self.cities_file = cities_file
-        self.api_key = api_key or os.getenv("OPENWEATHER_API_KEY", "")
+        self.key_file = key_file
+        self.api_key = (api_key if api_key is not None else (os.getenv("OPENWEATHER_API_KEY", "") or self._load_key_file())).strip()
         self.openweather_url = os.getenv("OPENWEATHER_URL", DEFAULT_OPENWEATHER_URL).strip() or DEFAULT_OPENWEATHER_URL
         self.ow_timeout = 3.0              # espera máxima por consulta (dentro del ciclo de 4 s)
         self.ow_errors: Dict[str, str] = {}  # último fallo de OpenWeather por ciudad
@@ -257,6 +259,22 @@ class WeatherControlOffice:
         self._report_openweather(city, error or (None if weather else "RESPUESTA_NO_VALIDA"))
         return weather
 
+    def _load_key_file(self) -> str:
+        """Lee la API Key de OpenWeather de un fichero (p. ej. api_key.txt) si existe."""
+        path = self.key_file
+        if not os.path.isabs(path):
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), self.key_file)
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        val = line.strip()
+                        if val and not val.startswith("#"):
+                            return val
+            except OSError:
+                pass
+        return ""
+
     def _report_openweather(self, city: str, error: Optional[str]):
         """Avisa de los fallos de OpenWeather por ciudad solo cuando cambian (sin saturar el log)."""
         key = city.strip().lower()
@@ -268,7 +286,7 @@ class WeatherControlOffice:
                 self.ow_errors.pop(key, None)
         if error and error != previous:
             text = self.OW_ERROR_TEXT.get(error, f"error de OpenWeather ({error})")
-            self.log(f"Aviso: sin dato válido de OpenWeather para '{city}': {text}. "
+            self.log(f"Imposible acceder al clima. Conexión con OpenWeather no disponible (sin dato válido de OpenWeather para '{city}': {text}). "
                      f"Central conserva el último estado conocido.")
         elif not error and previous:
             self.log(f"OpenWeather vuelve a responder para '{city}'.")
@@ -494,6 +512,7 @@ def main():
                         help="URL de API_Central (por defecto http://localhost:8080)")
     parser.add_argument("--cities", default="ciudades.json", help="Fichero JSON de ciudades")
     parser.add_argument("--key", default=None, help="API Key de OpenWeather")
+    parser.add_argument("--key-file", default="api_key.txt", help="Fichero con el API Key de OpenWeather (por defecto WM_W/api_key.txt)")
     parser.add_argument("--interval", type=float, default=4.0, help="Intervalo de consulta en segundos (por defecto 4.0)")
     args = parser.parse_args()
 
@@ -506,7 +525,8 @@ def main():
         central_api_url=args.central_api,
         cities_file=args.cities,
         api_key=args.key,
-        interval=args.interval
+        interval=args.interval,
+        key_file=args.key_file
     )
 
     t = threading.Thread(target=wco.run_monitoring_loop, daemon=True)

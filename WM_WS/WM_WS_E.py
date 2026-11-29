@@ -202,7 +202,10 @@ class WSEngine:
         now = time.time()
         if now - self._reject_log_ts.get(reason, 0.0) >= 10.0:
             self._reject_log_ts[reason] = now
-            self.log(f"Orden Kafka RECHAZADA ({reason}).")
+            if reason in ("CLAVE_O_INTEGRIDAD", "NO_CIFRADO", "FORMATO"):
+                self.log(f"Mensajes con WM_Central no comprensibles. Orden Kafka RECHAZADA ({reason}).")
+            else:
+                self.log(f"Orden Kafka RECHAZADA ({reason}).")
 
     def _open_command(self, message: dict) -> Optional[dict]:
         """Descifra y valida una orden de ws_commands dirigida a esta WS. Devuelve su contenido

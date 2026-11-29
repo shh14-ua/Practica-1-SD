@@ -164,7 +164,7 @@ class WSMonitor:
         try:
             status, data = self._registry_request("POST", "/api/stations", payload)
         except Exception as exc:
-            self.log(f"Fallo de conexión segura con WM_Registry ({exc}). Reintentando...")
+            self.log(f"WM_Registry no responde. Fallo de conexión segura con WM_Registry ({exc}). Reintentando...")
             return False
 
         if status in (200, 201):
@@ -336,12 +336,21 @@ class WSMonitor:
                     decrypted = decrypt_message(self.symmetric_key, resp)
                     if decrypted is not None:
                         resp = decrypted
+                    else:
+                        self.log("Mensajes con WM_Central no comprensibles. Error al descifrar respuesta de Central (discrepancia de clave simétrica).")
+                        return False
+
+                # Detección de fallo de integridad / clave distinta reportado por Central
+                if "Fallo de integridad" in resp or "Mensajes no comprensibles" in resp:
+                    self.log(f"Mensajes con WM_Central no comprensibles. Central rechazó la trama por discrepancia de clave simétrica ({resp}).")
+                    return False
 
                 # Detección de revocación de claves por supuesta vulnerabilidad (Release 2)
                 if "REVOKED" in resp:
                     self.log("¡ATENCIÓN! Central REVOCÓ las claves simétricas de esta estación. Estación en "
                              "FUERA DE SERVICIO. Use la opción 'k' para re-autenticarse y obtener nuevas claves.")
                     self.symmetric_key = None
+                    self._saved_good_key = None
                     self.key_revoked = True
                     self.central_blocked = True
                     self._close_central_sock()
@@ -352,9 +361,30 @@ class WSMonitor:
                 return "OK" in resp
 
             except (OSError, ConnectionError):
-                self.log("Se perdió la conexión con WM_Central al transmitir mensaje.")
+                self.log("Imposible conectar con WM_Central. Se perdió la conexión al transmitir mensaje.")
                 self._close_central_sock()
                 return False
+
+    def toggle_bad_key(self):
+        """Simula un cambio unilateral de la clave simétrica en la estación (o la restaura)
+        para demostrar en la corrección el fallo 'Mensajes no comprensibles' y su recuperación."""
+        from wm_crypto import generate_symmetric_key
+        with self.central_lock:
+            saved = getattr(self, "_saved_good_key", None)
+            if saved:
+                self.symmetric_key = saved
+                self._saved_good_key = None
+                self.log(f"[SIMULACIÓN] Clave simétrica legítima RESTAURADA ({mask_secret(self.symmetric_key)}). "
+                         f"La comunicación con WM_Central volverá a la normalidad.")
+                self._send_key_to_engine()
+            elif self.symmetric_key:
+                self._saved_good_key = self.symmetric_key
+                self.symmetric_key = generate_symmetric_key()
+                self.log(f"[SIMULACIÓN] Clave simétrica alterada unilateralmente en la WS ({mask_secret(self.symmetric_key)}). "
+                         f"Se producirá incidencia de 'Mensajes no comprensibles' con WM_Central. Pulse 'x' de nuevo para restaurar.")
+                self._send_key_to_engine()
+            else:
+                self.log("No hay clave simétrica activa para alterar (autentíquese primero en Central).")
 
     def reauthenticate(self):
         """Opción de menú para renovar credencial y volver a autenticarse tras revocación de claves."""
@@ -503,6 +533,7 @@ class WSMonitor:
         print("    b  -> Darse de baja en WM_Registry")
         print("    a  -> Autenticarse en WM_Central y recibir clave simétrica")
         print("    k  -> Re-autenticarse ante revocación de claves")
+        print("    x  -> Simular cambio de clave simétrica en la WS / Restaurar clave correcta")
         print("    s  -> Ver estado de seguridad (credencial y clave simétrica)")
         print("    q  -> Salir")
         print("=" * 60 + "\n")
@@ -522,6 +553,8 @@ class WSMonitor:
                     self.ensure_central_connection(manual=True)
                 elif cmd == "k":
                     self.reauthenticate()
+                elif cmd == "x":
+                    self.toggle_bad_key()
                 elif cmd == "s":
                     print(f"\n--- ESTADO DE SEGURIDAD [{self.ws_id}] ---")
                     print(f"  • Ubicación:      {self.location}")
@@ -538,7 +571,7 @@ class WSMonitor:
                     self.running = False
                     os._exit(0)
                 elif cmd:
-                    print("Opción no válida. Use 'r', 'b', 'a', 'k', 's' o 'q'.")
+                    print("Opción no válida. Use 'r', 'b', 'a', 'k', 'x', 's' o 'q'.")
             except Exception as e:
                 print(f"Error procesando comando: {e}")
 

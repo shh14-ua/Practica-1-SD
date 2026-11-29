@@ -861,12 +861,12 @@
         });
 
         // 2. Eventos de error/denegación en logs y auditoría
-        const errKeywords = ["DENEGAD", "FUGA", "AVERÍA", "ERROR", "REVOCAD", "ALERTA", "DESCONECTAD", "RECHAZAD", "FALLO", "BLOQUEAD", "INTERRUMPID"];
+        const errKeywords = ["DENEGAD", "FUGA", "AVERÍA", "ERROR", "REVOCAD", "ALERTA", "DESCONECTAD", "RECHAZAD", "FALLO", "BLOQUEAD", "INTERRUMPID", "COMPRENSIBLE", "INTEGRIDAD"];
         logs.slice().reverse().forEach(l => {
           const text = l.message || l.msg || "";
           const upper = text.toUpperCase();
           if (errKeywords.some(k => upper.includes(k))) {
-            const isCrit = upper.includes("FUGA") || upper.includes("DENEGAD") || upper.includes("REVOCAD") || upper.includes("ALERTA");
+            const isCrit = upper.includes("FUGA") || upper.includes("DENEGAD") || upper.includes("REVOCAD") || upper.includes("ALERTA") || upper.includes("COMPRENSIBLE") || upper.includes("INTEGRIDAD");
             errorItems.push(
               `<div class="log-line ${isCrit ? 'log-err' : 'log-warn'}">` +
               `<span class="log-time">[${escapeHtml(l.time || '')}]</span> ` +
