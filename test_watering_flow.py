@@ -1363,6 +1363,7 @@ class WaterManagementFlowTests(unittest.TestCase):
         engine.send_event = track_send
 
         # 1. Iniciar riego de 10s
+        t_start = time.monotonic()
         engine.start_watering("MANUAL", 10, transaction_id="TX-BLOCK-HEALTH")
         self.assertEqual(engine.state, "WATERING")
 
@@ -1374,6 +1375,7 @@ class WaterManagementFlowTests(unittest.TestCase):
         t0 = time.monotonic()
         resp = engine.handle_monitor_request("HEALTH#OK#BLOCKED")
         elapsed = time.monotonic() - t0
+        t_close = time.monotonic()
 
         self.assertEqual(resp, "OK")
         self.assertLess(elapsed, 0.5, "handle_monitor_request no debe bloquearse al tramitar BLOCKED")
@@ -1386,7 +1388,12 @@ class WaterManagementFlowTests(unittest.TestCase):
         self.assertEqual(engine.state, "BLOCKED", "El estado final debe ser BLOCKED")
         self.assertEqual(len(finished_events), 1)
         self.assertEqual(finished_events[0]["reason"], "CENTRAL_BLOCK")
-        self.assertEqual(finished_events[0]["vol"], 0.45)
+        # Volumen por tiempo real: a los 0.45 L ya medidos se suma, al cerrar, el agua del último tramo
+        # hasta el bloqueo (una fracción de segundo). Como mucho, el caudal máximo simulado
+        # (11.5 L/min) durante todo el tiempo real del riego; nunca menos de lo ya medido.
+        max_extra = 11.5 / 60.0 * (t_close - t_start)
+        self.assertGreaterEqual(finished_events[0]["vol"], 0.45)
+        self.assertLessEqual(finished_events[0]["vol"], round(0.45 + max_extra, 2) + 0.01)
         self.assertEqual(finished_events[0]["transaction_id"], "TX-BLOCK-HEALTH")
 
         # 4. Comprobar que en BLOCKED no se admiten nuevos riegos

@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -334,12 +335,14 @@ class TransactionDuplicateTests(unittest.TestCase):
             engine.symmetric_key = station_key  # estación autenticada (clave recibida del Monitor)
 
             # Iniciar riego con transaction_id asignado por Central (duración=0 para control manual en el test)
+            t_start = time.monotonic()
             engine.start_watering("FO-01", 0, transaction_id="TX-ENGINE-001")
             engine.accumulated_vol = 0.64
 
             # Simular caída temporal de Kafka al finalizar el riego
             kafka_available["ok"] = False
             engine.finish_watering("MANUAL")
+            t_close = time.monotonic()
 
             self.assertEqual(len(engine.pending_finished_events), 1)
             self.assertEqual(engine.pending_finished_events[0]["transaction_id"], "TX-ENGINE-001")
@@ -356,7 +359,13 @@ class TransactionDuplicateTests(unittest.TestCase):
             self.assertEqual(len(finished_ev), 1)
             self.assertEqual(started_ev[0]["transaction_id"], "TX-ENGINE-001")
             self.assertEqual(finished_ev[0]["transaction_id"], "TX-ENGINE-001")
-            self.assertAlmostEqual(finished_ev[0]["vol"], 0.64, places=2)
+            # El volumen se contabiliza por tiempo real: al cierre se suma el agua del último tramo
+            # (desde la última contabilización hasta el cierre), que aquí dura milisegundos. Por eso
+            # se esperan 0.64 L más, como mucho, el caudal máximo simulado (11.5 L/min) durante el
+            # tiempo real transcurrido, y nunca menos de lo ya medido.
+            max_extra = 11.5 / 60.0 * (t_close - t_start)
+            self.assertGreaterEqual(finished_ev[0]["vol"], 0.64)
+            self.assertLessEqual(finished_ev[0]["vol"], round(0.64 + max_extra, 2) + 0.01)
 
     def test_backward_compatibility_with_legacy_sqlite_schema(self):
         """Una base de datos SQLite existente sin columna transaction_id se migra sin perder su historial previo."""

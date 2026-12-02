@@ -171,6 +171,8 @@ python WM_Central/WM_Central.py 5000 localhost:9092 --web-port 8080 --san <HOST_
 - Secretos de API_Central (variables de entorno o fichero `.env` del despliegue, ver Paso 1.0; nunca en el repositorio):
   - `WM_ADMIN_TOKEN`: token de administración para las acciones de control por la API (regar, bloquear, activar, revocar claves, alta de WS). Solo las peticiones directas desde la propia máquina de Central están exentas; las que llegan a través del Front siempre lo requieren.
   - `WM_WEATHER_TOKEN`: secreto compartido con WM_W. Sin él configurado, Central rechaza todas las notificaciones climáticas.
+- **Consola de Central en Docker:** `docker attach wm_central` conecta con el menú de Central (pulse Intro para ver el indicador `WM_Central>`). Para **desconectarse sin detener Central** use la secuencia **Ctrl-P Ctrl-Q**. Si el cliente de `docker attach` se cierra de otra forma (fin de entrada) o se pulsa Ctrl-C, Central **no se detiene**: lo indica en el log y la consola vuelve a funcionar en la siguiente conexión (si la entrada queda cerrada definitivamente, Central sigue en marcha sin menú, sin consumo de CPU). Para detener Central de forma intencionada: comando `q` con confirmación, o `docker stop wm_central` / `docker compose stop central`, que envía SIGTERM y produce una parada ordenada (código de salida 0).
+- **API_Central independiente del núcleo:** el servidor HTTP corre bajo un supervisor. Desde la consola de Central (`docker attach wm_central` en Docker) el comando `api off` lo detiene de forma controlada (libera el puerto 8080; el núcleo, los sockets con los Monitores y los riegos por Kafka siguen funcionando, y el Front y WM_W muestran que API_Central no está disponible), `api on` lo recupera sin reiniciar Central y `api` muestra su estado. Una parada con `api off` nunca se relanza sola; una caída inesperada (el hilo HTTP termina con error o deja de aceptar conexiones) se relanza automáticamente. Se auditan `API_STOPPED`, `API_ERROR` y `API_RESTORED`.
 - Central consulta cada 10 s a WM_Registry (`GET /api/stations` por HTTPS, validando su certificado con `$WM_REGISTRY_CA`) qué WS están dadas de alta, para mostrar su estado de registro.
 
 **API_Central (REST):**
@@ -249,7 +251,9 @@ python WM_WS/WM_WS_M.py 6001 <IP_CENTRAL>:5000 WS-01 --loc "River Park" --regist
 
 **Clave simétrica desincronizada (BAD_KEY):**
 - Si la clave de una WS deja de coincidir con la de Central (simulable con la opción `x` del Monitor, que la altera y, pulsada de nuevo, la restaura), Central muestra y audita «Imposible conectar con WS X. Mensajes no comprensibles» (`INTEGRITY_FAIL`), el Monitor «Mensajes con WM_Central no comprensibles» y avisa al Engine (`HEALTH#BAD_KEY`), que muestra el mismo error y no admite nuevos riegos (el riego en curso termina con normalidad).
-- La clave nunca se cambia ni se renueva automáticamente por este motivo. Cuando vuelve a coincidir, Central registra `CHANNEL_RESTORED` y el Monitor y el Engine muestran «Comunicación cifrada con WM_Central restablecida».
+- El estado del canal cifrado se mantiene separado del estado operativo de la WS: la estación conserva su estado (p. ej. DISPONIBLE), pero mientras dura el fallo Central **deniega en el acto** sus riegos («WS X no disponible. Imposible conectar con WS X. Mensajes no comprensibles»), API_Central expone `channel_error` (desde cuándo y cuántas tramas se han rechazado) y el Front lo muestra en la fila de la estación y en «Errores» hasta que se restablece.
+- Auditoría: el primer `INTEGRITY_FAIL` de cada episodio se registra siempre; mientras persiste, como máximo uno cada 30 s con el número de tramas omitidas. La recuperación (`CHANNEL_RESTORED`) se registra siempre, con el total de tramas rechazadas durante el episodio.
+- La clave nunca se cambia ni se renueva automáticamente por este motivo. Cuando vuelve a coincidir, Central registra `CHANNEL_RESTORED` y el Monitor y el Engine muestran «Comunicación cifrada con WM_Central restablecida». Una re-autenticación (clave nueva) también cierra el episodio; una revocación lo cierra sin recuperación.
 
 **Paso 3.2 — Motor de la Estación (WM_WS_E):**
 ```bash
@@ -257,6 +261,7 @@ python WM_WS/WM_WS_E.py <IP_KAFKA>:9092 localhost:6001
 ```
 - Recibe del Monitor el identificador `WS-01` y la clave simétrica.
 - Ejecuta las órdenes de riego y publica telemetría.
+- El volumen consumido se calcula con el tiempo real de riego (reloj monotónico): no depende de cuántos ciclos de telemetría se completen, de modo que es correcto aunque un envío a Kafka bloquee temporalmente el bucle (p. ej. broker caído). Incluye el último tramo hasta el cierre y nunca cuenta tiempo posterior a la finalización o interrupción del riego.
 
 **Revocación de claves y recuperación de la estación:**
 - Desde Central (CLI `k <WS>`, botón "Restaurar Claves" del Front o `POST /api/action` con `revoke_keys`) se borran las claves de la WS, que queda FUERA DE SERVICIO. Justo antes de borrarla, Central envía por Kafka una última orden `BLOCK` cifrada con esa clave, que detiene el Engine aunque su Monitor no pueda recibir el aviso (p. ej. corte de red con Central). El Monitor lo recibe como respuesta a su siguiente mensaje, ordena al Engine borrar su clave (`CLEAR_KEY`) y bloquearse, y deja de re-autenticarse automáticamente. Tras autenticarse, el Monitor envía al Engine el estado (bloqueado o activo) que indica Central.
@@ -269,6 +274,7 @@ python WM_WS/WM_WS_E.py <IP_KAFKA>:9092 localhost:6001
 **Canal Kafka cifrado Central ↔ Engine (`ws_commands` / `ws_events`):**
 - Cada mensaje viaja como `{"ws": "<WS>", "enc": "ENC:<token Fernet>"}`: solo el identificador de la estación es visible (para elegir la clave) y se rechaza cualquier otro campo en claro (`CAMPOS_EXTRA`). Dentro del cifrado van la orden o el evento, el tipo (`cmd`/`evt`), la WS y un número de secuencia creciente.
 - Se rechazan los mensajes en claro, manipulados, cifrados con otra clave (anterior o revocada), de otra WS, del sentido contrario o repetidos. Central registra los rechazos en la auditoría (`KAFKA_REJECTED`, como máximo uno cada 30 s por estación y motivo).
+- **Alarma aislada tras reiniciar Central (comportamiento conocido):** Central guarda las claves simétricas solo en memoria. Si se reinicia mientras un Engine sigue publicando (p. ej. telemetría de un riego en curso), al volver lee esos eventos atrasados, cifrados con la clave anterior a la nueva autenticación, y no puede descifrarlos: puede aparecer una vez el aviso «Imposible conectar con WS X. Mensajes no comprensibles en Kafka». No indica un fallo actual: el `FINISHED` pendiente se reenvía con la clave nueva y se registra con normalidad. Un fallo real de clave se distingue porque persiste y aparece también en el canal por socket (`INTEGRITY_FAIL`, aviso permanente en el Front).
 - Sin clave vigente Central no envía órdenes a esa estación y el Engine no acepta órdenes ni nuevos riegos (tampoco manuales), no publica nada en claro y conserva los `FINISHED` pendientes, que reenvía cifrados al recibir una clave nueva. Al revocarse las claves o darse de baja, el Monitor ordena al Engine borrar la suya (`CLEAR_KEY`); si estaba regando, el Engine cierra la válvula en ese momento (motivo `KEYS_CLEARED`), de modo que la baja del Monitor interrumpe el riego como en la Release 1.
 - Central confirma cada `FINISHED` registrado con la orden cifrada `ACK_FINISHED` (también los duplicados). El Engine conserva los `FINISHED` no confirmados y, si su clave cambia antes de la confirmación (re-autenticación, reinicio de Central o revocación), los reenvía cifrados con la clave nueva; Central descarta los duplicados por `transaction_id` y un `FINISHED` de una transacción anterior nunca altera el estado de un riego en curso.
 - El Engine guarda en `WM_WS/.engine_state/<WS>.json` (o `$WM_ENGINE_STATE_DIR`; con Docker, `data/engine_state`) la huella de su clave y el último número de secuencia aceptado, para no aceptar órdenes repetidas tras reiniciarse con la misma clave. No contiene la clave.
@@ -292,6 +298,7 @@ Las pruebas del canal TLS entre Central y los Monitores están en `test_tls_cent
 ```bash
 python test_tls_central.py
 python test_credential_recovery.py   # tokens caducados, REVOKED/INVALID/REGISTRY_UNAVAILABLE, reinicio del Monitor y BAD_KEY
+python test_phase3_fixes.py          # canal cifrado en fallo, auditoría limitada, consumo por tiempo real y API_Central independiente
 ```
 
 El proyecto incluye una suite de pruebas completa en `test_release2.py`:

@@ -82,6 +82,11 @@ class WSEngine:
         self.duration_limit = 0
         self.session_id = 0
         self.watering_deadline = 0.0
+        # Contabilidad del volumen por tiempo real (reloj monotónico): instante hasta el que ya se ha
+        # sumado agua y último caudal medido. Así el volumen corresponde a la duración real del riego
+        # aunque un envío a Kafka bloquee temporalmente el bucle de telemetría.
+        self._vol_accounted_until = 0.0
+        self._last_flow: Optional[float] = None
         self.timer_event = threading.Event()
         self.started_event = threading.Event()
         self.started_sent = False
@@ -434,6 +439,8 @@ class WSEngine:
             )
             self.accumulated_vol = 0.0
             self.watering_start_time = time.monotonic()
+            self._vol_accounted_until = self.watering_start_time
+            self._last_flow = None
             self.duration_limit = duration
             self.watering_deadline = (
                 self.watering_start_time + duration if duration > 0 else 0.0
@@ -504,9 +511,10 @@ class WSEngine:
                 if self.duration_limit > 0 and elapsed >= self.duration_limit:
                     break
 
-                # Simular el caudal y actualizar el volumen acumulado siempre (físico).
+                # Simular el caudal y sumar el agua del tiempo REAL transcurrido desde la última
+                # contabilización (no un segundo fijo por vuelta).
                 flow = round(random.uniform(8.5, 11.5), 2)
-                self.accumulated_vol += flow / 60.0
+                self._accumulate_volume_locked(flow)
                 curr_vol = round(self.accumulated_vol, 2)
                 op = self.current_op
                 tx_id = self.current_tx_id
@@ -537,6 +545,23 @@ class WSEngine:
                     self.pending_telemetry -= 1
                     self.telemetry_done.notify_all()
 
+    def _watering_end_limit(self) -> float:
+        """Instante (monotónico) en el que el riego debe terminar por duración, o infinito."""
+        if self.duration_limit > 0:
+            return self.watering_start_time + self.duration_limit
+        return float("inf")
+
+    def _accumulate_volume_locked(self, flow: float, now: Optional[float] = None):
+        """Suma el volumen de 'flow' (L/min) entre la última contabilización y 'now', sin pasar del
+        límite de duración del riego. Requiere self.lock."""
+        now = time.monotonic() if now is None else now
+        until = min(now, self._watering_end_limit())
+        dt = until - self._vol_accounted_until
+        if dt > 0:
+            self.accumulated_vol += flow / 60.0 * dt
+            self._vol_accounted_until = until
+        self._last_flow = flow
+
     def _close_watering_locked(self, reason: str) -> tuple[Optional[dict], Optional[threading.Event]]:
         """Cierra el riego físicamente y actualiza el estado atómicamente bajo self.lock.
         Devuelve (summary_data, started_event) para su posterior publicación fuera del cerrojo."""
@@ -545,9 +570,14 @@ class WSEngine:
                 self.state = "BLOCKED"
             return None, None
 
+        # Último tramo: agua entre la última contabilización y el cierre (o el límite de duración, si
+        # el cierre llega más tarde), con el último caudal medido. Nunca se cuenta tiempo posterior.
+        now = time.monotonic()
+        last_flow = self._last_flow if self._last_flow is not None else round(random.uniform(8.5, 11.5), 2)
+        self._accumulate_volume_locked(last_flow, now)
         elapsed = max(
             0,
-            int(round(time.monotonic() - self.watering_start_time))
+            int(round(min(now, self._watering_end_limit()) - self.watering_start_time))
         )
         total_vol = round(self.accumulated_vol, 2)
         op = self.current_op

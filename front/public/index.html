@@ -763,6 +763,10 @@
             const alertBadge = s.weather_alert
               ? `<div class="alert-pill">❄️ Alerta Clima: ${escapeHtml(s.weather_alert.reason)}</div>`
               : '';
+            // Estado del canal cifrado (independiente del estado operativo de la estación)
+            const channelBadge = s.channel_error
+              ? `<div class="alert-pill">🔐 Mensajes no comprensibles desde las ${escapeHtml(s.channel_error.since)}</div>`
+              : '';
 
             return `
               <tr>
@@ -773,7 +777,7 @@
                   <span class="${getStatusClass(s.status)}">${escapeHtml(s.status)}</span>
                   ${engineDetail}
                 </td>
-                <td>${keyBadge}</td>
+                <td>${keyBadge} ${channelBadge}</td>
                 <td>${Number(s.flow || 0).toFixed(1)} L/min</td>
                 <td>${Number(s.vol || 0).toFixed(1)} L</td>
                 <td>${escapeHtml(s.operator || '—')}</td>
@@ -867,6 +871,10 @@
                   : 'Bloqueada por orden de Central');
             errorItems.push(`<div class="log-line log-warn">⚠️ <strong>[${escapeHtml(s.id)}] FUERA DE SERVICIO:</strong> ${escapeHtml(why)}</div>`);
           }
+          // Fallo vigente del canal cifrado: se muestra mientras persista y desaparece al restablecerse
+          if (s.channel_error) {
+            errorItems.push(`<div class="log-line log-err">🔐 <strong>[${escapeHtml(s.id)}]</strong> Imposible conectar con ${escapeHtml(s.id)}. Mensajes no comprensibles (desde las ${escapeHtml(s.channel_error.since)}, ${Number(s.channel_error.count)} tramas rechazadas). WS no disponible para nuevos riegos.</div>`);
+          }
         });
 
         // 2. Eventos de error/denegación en logs y auditoría
@@ -928,7 +936,7 @@
         }
 
       } catch (err) {
-        document.getElementById('connStatus').innerText = "DESCONECTADO DE CENTRAL";
+        document.getElementById('connStatus').innerText = "API_Central NO DISPONIBLE: imposible obtener datos de Central";
         document.getElementById('connStatus').style.background = "#dc2626";
       }
     }

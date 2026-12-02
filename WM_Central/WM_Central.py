@@ -17,6 +17,7 @@ import http.server
 import json
 import os
 import re
+import signal
 import socket
 import sqlite3
 import ssl
@@ -106,8 +107,20 @@ class WMCentral:
         self.weather_status: Dict[str, Dict[str, Any]] = {}
         # Errores de acceso a OpenWeather reportados por WM_W {city_key: error_info}
         self.weather_service_errors: Dict[str, Dict[str, Any]] = {}
-        # Estaciones que sufrieron fallo de integridad/descifrado y están pendientes de restauración
-        self._integrity_failed_ws: set = set()
+        # Estado del CANAL CIFRADO (independiente del estado operativo de la WS): estaciones cuyos
+        # mensajes por socket no se pueden descifrar con su clave vigente {ws_id: {"since", "count"}}.
+        # Mientras una WS figure aquí se deniegan sus riegos; sale al recibir un mensaje correcto,
+        # al re-autenticarse (clave nueva) o al revocarse sus claves.
+        self._integrity_failed_ws: Dict[str, Dict[str, Any]] = {}
+        # API_Central (servidor HTTP) gestionado de forma independiente del núcleo: se puede detener y
+        # recuperar sin interrumpir Central ni los riegos. _api_stopped_by_admin distingue una parada
+        # voluntaria ('api off', sin reinicio automático) de una caída inesperada (se relanza sola).
+        self._web_server = None
+        self._web_thread: Optional[threading.Thread] = None
+        self._api_lock = threading.RLock()
+        self._api_stopped_by_admin = False
+        self._api_crashed = False
+        self._stopping = False
 
         # Configuración de WM_Registry
         self.registry_db_path = os.getenv("WM_REGISTRY_DB", "registry.db")
@@ -612,6 +625,60 @@ class WMCentral:
         self.log(desc, ws_id=st_id)
         return f"STATUS#KO#{code}#{resp}"
 
+    # --------------------------------------------------------------------------
+    # ESTADO DEL CANAL CIFRADO (fallos de integridad por socket)
+    # --------------------------------------------------------------------------
+    INTEGRITY_AUDIT_INTERVAL = 30.0
+
+    def _channel_integrity_failed(self, ws_id: str, client_ip: str):
+        """Registra una trama no descifrable de la WS. El primer fallo de cada episodio se audita y se
+        muestra siempre; los siguientes como máximo uno cada 30 s, indicando cuántos se omitieron."""
+        now = time.time()
+        throttle_key = (ws_id, "INTEGRITY_FAIL", "CLAVE_O_INTEGRIDAD")
+        with self.lock:
+            entry = self._integrity_failed_ws.get(ws_id)
+            first = entry is None
+            if first:
+                self._integrity_failed_ws[ws_id] = {"since": datetime.now().strftime("%H:%M:%S"), "count": 1}
+                # El primer aviso cuenta como el último registrado para la limitación posterior
+                self._kafka_reject_audit[throttle_key] = [now, 0]
+            else:
+                entry["count"] += 1
+        err_msg = (f"Imposible conectar con {ws_id}. Mensajes no comprensibles "
+                   f"(error de integridad o descifrado con clave simétrica).")
+        if first:
+            self.audit_event(ws_id, client_ip, "INTEGRITY_FAIL", err_msg,
+                             "Motivo: CLAVE_O_INTEGRIDAD | inicio del fallo del canal cifrado")
+            self.log(f"{err_msg} Se deniegan sus riegos hasta que se restablezca la comunicación.", ws_id=ws_id)
+        elif self._audit_throttled(ws_id, client_ip, "INTEGRITY_FAIL", "CLAVE_O_INTEGRIDAD",
+                                   f"{err_msg} El fallo persiste.", self.INTEGRITY_AUDIT_INTERVAL):
+            self.log(f"{err_msg} El fallo persiste.", ws_id=ws_id)
+
+    def _channel_integrity_restored(self, ws_id: str, client_ip: str, how: str):
+        """Cierra el episodio de fallo de integridad (si lo hay) y audita siempre la recuperación,
+        con el número de tramas rechazadas durante el episodio."""
+        with self.lock:
+            entry = self._integrity_failed_ws.pop(ws_id, None)
+            if entry is None:
+                return
+            self._kafka_reject_audit.pop((ws_id, "INTEGRITY_FAIL", "CLAVE_O_INTEGRIDAD"), None)
+        rest_msg = f"Comunicación segura con {ws_id} RESTAURADA: {how}."
+        self.log(rest_msg, ws_id=ws_id)
+        self.audit_event(ws_id, client_ip, "CHANNEL_RESTORED", rest_msg,
+                         f"{entry['count']} tramas rechazadas desde las {entry['since']}")
+
+    def _channel_integrity_closed(self, ws_id: str):
+        """Cierra el episodio sin recuperación del canal (p. ej. revocación: ya no hay clave)."""
+        with self.lock:
+            self._integrity_failed_ws.pop(ws_id, None)
+            self._kafka_reject_audit.pop((ws_id, "INTEGRITY_FAIL", "CLAVE_O_INTEGRIDAD"), None)
+
+    def channel_error(self, ws_id: str) -> Optional[Dict[str, Any]]:
+        """Fallo vigente del canal cifrado de la WS ({"since", "count"}) o None."""
+        with self.lock:
+            entry = self._integrity_failed_ws.get(ws_id)
+            return dict(entry) if entry else None
+
     def revoke_station_keys(self, ws_id: str, source_ip: str = "CENTRAL", origin_note: str = "") -> bool:
         """Revoca las claves simétricas de una estación ante supuesta vulnerabilidad.
         La estación queda FUERA DE SERVICIO y obligada a re-autenticarse."""
@@ -624,6 +691,9 @@ class WMCentral:
                 if self.station_keys.get(clean_id):
                     self.send_ws_command(clean_id, "BLOCK", reason="KEYS_REVOKED")
                 self.station_keys.pop(clean_id, None)
+                # Sin clave no hay canal cifrado que vigilar: el fallo de integridad (si lo había) se
+                # cierra; la estación queda FUERA DE SERVICIO por la revocación
+                self._channel_integrity_closed(clean_id)
                 st = self.stations[clean_id]
                 old_status = st["status"]
                 # La WS sigue FUERA DE SERVICIO (aunque su Monitor se desconecte) hasta que se
@@ -1063,21 +1133,10 @@ class WMCentral:
 
                     decrypted = decrypt_message(sym_key, raw_msg)
                     if decrypted is None:
-                        err_msg = f"Imposible conectar con {station_id}. Mensajes no comprensibles (error de integridad o descifrado con clave simétrica)."
-                        with self.lock:
-                            self._integrity_failed_ws.add(station_id)
-                        self.audit_event(
-                            station_id, client_ip, "INTEGRITY_FAIL",
-                            err_msg
-                        )
-                        self.log(err_msg, ws_id=station_id)
+                        self._channel_integrity_failed(station_id, client_ip)
                         return "STATUS#KO#Fallo de integridad o clave invalida: Mensajes no comprensibles"
-                    with self.lock:
-                        if station_id in self._integrity_failed_ws:
-                            self._integrity_failed_ws.discard(station_id)
-                            rest_msg = f"Comunicación segura con {station_id} RESTAURADA: mensajes descifrados correctamente."
-                            self.log(rest_msg, ws_id=station_id)
-                            self.audit_event(station_id, client_ip, "CHANNEL_RESTORED", rest_msg)
+                    self._channel_integrity_restored(
+                        station_id, client_ip, "mensajes descifrados correctamente con la clave vigente")
                     raw_msg = decrypted
 
                 parts = raw_msg.strip().split("#")
@@ -1127,6 +1186,8 @@ class WMCentral:
                         sym_key = generate_symmetric_key()
                         self.station_keys[st_id] = sym_key
                         self._evt_seq.pop(st_id, None)  # los eventos con la clave anterior dejan de valer
+                        # Clave nueva: el canal cifrado deja de estar en fallo (si lo estaba)
+                        self._channel_integrity_restored(st_id, client_ip, "nueva clave simétrica tras re-autenticación")
 
                         station_id = st_id
                         old_sock = self.station_sockets.get(st_id)
@@ -1495,6 +1556,14 @@ class WMCentral:
                     motivo = "está desconectada de la red"
                 self.notify_operator(op, "DENY", ws_id, f"DENEGADO: {motivo}")
                 return False, f"DENEGADO: {motivo}"
+
+            # El estado operativo es DISPONIBLE, pero el canal cifrado con la WS falla: la orden de
+            # riego no se podría entender en la estación, así que se deniega en el acto
+            if ws_id in self._integrity_failed_ws:
+                msg = (f"DENEGADO: WS {ws_id} no disponible. Imposible conectar con {ws_id}. "
+                       f"Mensajes no comprensibles")
+                self.notify_operator(op, "DENY", ws_id, msg)
+                return False, msg
 
             # 4. Autorizar e iniciar
 
@@ -1983,6 +2052,8 @@ class WMCentral:
             "has_key": s["id"] in self.station_keys,
             "keys_revoked": bool(s.get("keys_revoked")),
             "central_block": bool(s.get("central_block")),
+            # Estado del canal cifrado, separado del estado operativo ("status")
+            "channel_error": self.channel_error(s["id"]),
             "weather_alert": self.weather_alerts.get(s["id"]),
             "weather_info": self.weather_status.get(s["id"]),
             **self._registry_fields(s["id"]),
@@ -2052,6 +2123,151 @@ class WMCentral:
             return values, ""
         except Exception:
             return None, "Datos climáticos no válidos"
+
+    # --------------------------------------------------------------------------
+    # CONTROL DE API_CENTRAL (parada / recuperación independientes del núcleo)
+    # --------------------------------------------------------------------------
+    API_SUPERVISOR_INTERVAL = 2.0
+
+    def _run_web_server_guarded(self):
+        """Ejecuta el servidor HTTP. Si termina por una excepción (caída inesperada) lo deja anotado
+        para que el supervisor lo relance; si termina por 'api off' no se relanza."""
+        try:
+            self.run_web_server()
+        except Exception as exc:
+            with self._api_lock:
+                first = not self._api_crashed   # solo se informa la primera caída de cada episodio
+                self._api_crashed = True
+            if first:
+                self.log(f"API_Central CAÍDA de forma inesperada ({type(exc).__name__}: {exc}). "
+                         f"El núcleo de Central y los riegos continúan; se intentará relanzar.")
+                self.audit_event("API_CENTRAL", "CENTRAL", "API_ERROR",
+                                 "API_Central caída de forma inesperada; el servicio de riego continúa.",
+                                 f"{type(exc).__name__}: {exc}"[:200])
+        finally:
+            with self._api_lock:
+                srv, self._web_server = self._web_server, None
+            if srv is not None:
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
+
+    def _start_web_thread_locked(self):
+        self._web_thread = threading.Thread(target=self._run_web_server_guarded, daemon=True,
+                                            name="API_Central")
+        self._web_thread.start()
+
+    def run_api_supervisor(self):
+        """Mantiene API_Central en marcha: la relanza tras una caída inesperada, nunca tras 'api off'."""
+        with self._api_lock:
+            self._start_web_thread_locked()
+        failed_checks = 0
+        while self.running:
+            time.sleep(self.API_SUPERVISOR_INTERVAL)
+            # Un servidor cuyo hilo sigue vivo pero que ya no acepta conexiones (p. ej. fallo del
+            # socket de escucha) también está caído: tras dos comprobaciones fallidas se detiene para
+            # relanzarlo
+            with self._api_lock:
+                srv = self._web_server if not self._api_stopped_by_admin else None
+            if srv is not None and not self._api_accepts_connections():
+                failed_checks += 1
+                if failed_checks >= 2:
+                    failed_checks = 0
+                    self._handle_unresponsive_api(srv)
+            else:
+                failed_checks = 0
+            relaunch = False
+            with self._api_lock:
+                alive = self._web_thread is not None and self._web_thread.is_alive()
+                if not alive and not self._api_stopped_by_admin:
+                    relaunch = True
+                    self._start_web_thread_locked()
+            if relaunch and self._wait_api_listening(5.0):
+                with self._api_lock:
+                    was_crash, self._api_crashed = self._api_crashed, False
+                if was_crash:
+                    self.log("API_Central RESTAURADA tras la caída: el Front y WM_W pueden reconectar.")
+                    self.audit_event("API_CENTRAL", "CENTRAL", "API_RESTORED",
+                                     "API_Central restaurada automáticamente tras una caída inesperada.")
+
+    def _api_accepts_connections(self) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", self.web_port), timeout=1.0):
+                return True
+        except OSError:
+            return False
+
+    def _handle_unresponsive_api(self, srv):
+        """API_Central sin respuesta aunque su hilo siga vivo: se trata como una caída inesperada."""
+        with self._api_lock:
+            if self._web_server is not srv or self._api_stopped_by_admin:
+                return
+            first = not self._api_crashed
+            self._api_crashed = True
+            thread = self._web_thread
+        if first:
+            self.log("API_Central CAÍDA de forma inesperada (no acepta conexiones). El núcleo de Central "
+                     "y los riegos continúan; se relanza.")
+            self.audit_event("API_CENTRAL", "CENTRAL", "API_ERROR",
+                             "API_Central caída de forma inesperada; el servicio de riego continúa.",
+                             "El servidor HTTP no acepta conexiones")
+        try:
+            srv.shutdown()
+        except Exception:
+            pass
+        if thread is not None:
+            thread.join(timeout=5.0)
+
+    def _wait_api_listening(self, timeout: float) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with self._api_lock:
+                if self._web_server is not None:
+                    return True
+            time.sleep(0.05)
+        return False
+
+    def api_status(self) -> str:
+        with self._api_lock:
+            if self._web_server is not None:
+                return "EN MARCHA"
+            return "DETENIDA (api off)" if self._api_stopped_by_admin else "NO DISPONIBLE (relanzando)"
+
+    def api_stop(self, source_ip: str = "CENTRAL") -> bool:
+        """Parada voluntaria de API_Central: libera el puerto y no se relanza hasta 'api on'."""
+        with self._api_lock:
+            self._api_stopped_by_admin = True
+            srv, thread = self._web_server, self._web_thread
+        if srv is None:
+            self.log("API_Central ya estaba detenida.")
+            return False
+        srv.shutdown()   # termina serve_forever; el hilo cierra el socket en su 'finally'
+        if thread is not None:
+            thread.join(timeout=5.0)
+        self.log("API_Central DETENIDA por el administrador (api off). El servicio de riego continúa; "
+                 "el Front y WM_W no podrán contactar con Central hasta 'api on'.")
+        self.audit_event("API_CENTRAL", source_ip, "API_STOPPED",
+                         "API_Central detenida por el administrador (parada controlada).")
+        return True
+
+    def api_start(self, source_ip: str = "CENTRAL") -> bool:
+        """Recupera API_Central tras 'api off' sin reiniciar Central."""
+        with self._api_lock:
+            if self._web_server is not None:
+                self.log("API_Central ya está en marcha.")
+                return False
+            self._api_stopped_by_admin = False
+            self._api_crashed = False
+            if self._web_thread is None or not self._web_thread.is_alive():
+                self._start_web_thread_locked()
+        if not self._wait_api_listening(5.0):
+            self.log("API_Central no se pudo iniciar todavía; el supervisor lo seguirá intentando.")
+            return False
+        self.log(f"API_Central RESTAURADA (api on) en el puerto {self.web_port}.")
+        self.audit_event("API_CENTRAL", source_ip, "API_RESTORED",
+                         "API_Central restaurada por el administrador (api on).")
+        return True
 
     def run_web_server(self):
         central_self = self
@@ -2147,6 +2363,7 @@ class WMCentral:
                                 item = dict(s)
                                 item["has_key"] = (s["id"] in central_self.station_keys)
                                 item["keys_revoked"] = bool(s.get("keys_revoked"))
+                                item["channel_error"] = central_self.channel_error(s["id"])
                                 item["weather_alert"] = central_self.weather_alerts.get(s["id"])
                                 item["weather_info"] = central_self.weather_status.get(s["id"])
                                 item.update(central_self._registry_fields(s["id"]))
@@ -2368,7 +2585,8 @@ class WMCentral:
                 self._dispatch("DELETE")
 
         server = http.server.ThreadingHTTPServer(("0.0.0.0", self.web_port), DashboardHandler)
-        self._web_server = server
+        with self._api_lock:
+            self._web_server = server
         self.log(f"Panel Web interactivo disponible en http://0.0.0.0:{self.web_port}/")
         server.serve_forever()
 
@@ -2395,15 +2613,35 @@ class WMCentral:
             f"  {COLOR_BOLD}k <WS>{COLOR_RESET}          -> Restaurar / revocar claves simétricas de una WS\n"
             f"  {COLOR_BOLD}aud{COLOR_RESET}             -> Ver registro de auditoría estructurado\n"
             f"  {COLOR_BOLD}w{COLOR_RESET}               -> Ver alertas meteorológicas (WM_W)\n"
-            f"  {COLOR_BOLD}q{COLOR_RESET}               -> Salir\n"
+            f"  {COLOR_BOLD}api [on|off]{COLOR_RESET}    -> Estado / detener / recuperar API_Central (sin parar Central)\n"
+            f"  {COLOR_BOLD}q{COLOR_RESET}               -> Detener WM_Central (pide confirmación)\n"
+            f"  Desconectarse de la consola sin detener Central: Ctrl-P Ctrl-Q\n"
         )
         print(help_text)
 
+        eof_times: List[float] = []
         while self.running:
             try:
                 line = input("WM_Central> ").strip()
-            except (EOFError, KeyboardInterrupt):
-                break
+            except EOFError:
+                # Fin de entrada: p. ej. se cerró el cliente de 'docker attach'. Central NO se detiene.
+                # En una terminal la siguiente lectura espera a una nueva conexión; si los EOF se
+                # repiten sin pausa (entrada cerrada definitivamente) se deja de leer la consola.
+                now = time.time()
+                eof_times = [t for t in eof_times if now - t < self.CONSOLE_EOF_WINDOW] + [now]
+                if len(eof_times) >= self.CONSOLE_EOF_LIMIT:
+                    self.log("Entrada de la consola cerrada: WM_Central continúa en marcha sin menú interactivo.")
+                    self._keep_alive_without_console()
+                    return
+                self.log("Consola desconectada (fin de entrada). WM_Central sigue en marcha; vuelva a "
+                         "conectarse con 'docker attach wm_central' y desconéctese con Ctrl-P Ctrl-Q.")
+                time.sleep(1.0)
+                continue
+            except KeyboardInterrupt:
+                print("\nCtrl-C ignorado: WM_Central sigue en marcha. Use 'q' para detenerlo de forma "
+                      "intencionada o Ctrl-P Ctrl-Q para desconectarse de la consola.", flush=True)
+                continue
+            eof_times.clear()   # una lectura correcta demuestra que la consola vuelve a estar conectada
             if not line:
                 continue
 
@@ -2467,9 +2705,23 @@ class WMCentral:
                             loc = self.stations.get(wid, {}).get("location", "—")
                             print(f"  • {wid:<7} | Ubicación: {loc:<14} | Sin datos recibidos aún de WM_W")
                 print()
+            elif cmd == "api":
+                sub = parts[1].lower() if len(parts) >= 2 else ""
+                if sub == "off":
+                    self.api_stop()
+                elif sub == "on":
+                    self.api_start()
+                else:
+                    print(f"API_Central: {self.api_status()}")
             elif cmd == "q":
-                self.running = False
-                break
+                try:
+                    answer = input("¿Detener WM_Central? Se interrumpirá el servicio de riego (s/N): ")
+                except (EOFError, KeyboardInterrupt):
+                    answer = ""
+                if answer.strip().lower() in ("s", "si", "sí"):
+                    self.shutdown("detenido desde la consola (q)")
+                    break
+                print("WM_Central sigue en marcha.")
             else:
                 print(help_text)
 
@@ -2491,20 +2743,66 @@ class WMCentral:
         threading.Thread(target=self.run_kafka_events_consumer, daemon=True).start()
         threading.Thread(target=self.run_kafka_status_publisher, daemon=True).start()
 
-        # 3. Hilo del Servidor Web (si web_port > 0)
+        # 3. API_Central (servidor web) bajo un supervisor que lo relanza si cae (si web_port > 0)
         if self.web_port > 0:
-            threading.Thread(target=self.run_web_server, daemon=True).start()
+            threading.Thread(target=self.run_api_supervisor, daemon=True).start()
 
         self.log(f"WM_Central en marcha. Sockets puerto {self.socket_port}, Kafka en {self.kafka_bootstrap}")
+
+        # Parada ordenada con 'docker stop' (SIGTERM). En el contenedor Central es el proceso 1, que
+        # ignora las señales sin manejador: sin él Docker tendría que matarlo (SIGKILL) al agotar la espera.
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, self._on_sigterm)
 
         # Si stdin es interactivo, mostramos el menú CLI; de lo contrario, mantenemos el proceso vivo
         if sys.stdin.isatty():
             self.run_cli_menu()
         else:
             self.log("Modo no interactivo (p. ej. en contenedor Docker o Railway). Panel impreso periódicamente.")
+            self._keep_alive_without_console()
+
+    CONSOLE_EOF_WINDOW = 10.0   # s
+    CONSOLE_EOF_LIMIT = 3       # EOF seguidos dentro de la ventana => entrada cerrada definitivamente
+
+    def _keep_alive_without_console(self):
+        """Mantiene Central en marcha sin leer la consola (sin consumo de CPU). Un Ctrl-C/SIGINT en
+        este modo es una parada intencionada y se atiende de forma ordenada."""
+        try:
             while self.running:
                 time.sleep(30)
-                self.print_panel()
+                if self.running:
+                    self.print_panel()
+        except KeyboardInterrupt:
+            self.shutdown("SIGINT recibido sin consola interactiva")
+
+    def _on_sigterm(self, signum, frame):
+        self.shutdown("señal SIGTERM (p. ej. docker stop)")
+        sys.exit(0)
+
+    def shutdown(self, reason: str = ""):
+        """Detención ordenada e intencionada de WM_Central (una sola vez)."""
+        if self._stopping:
+            return
+        self._stopping = True
+        self.log(f"Deteniendo WM_Central de forma ordenada ({reason}).")
+        self.running = False
+        with self._api_lock:
+            self._api_stopped_by_admin = True   # el supervisor no debe relanzar API_Central
+            srv = self._web_server
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+        producer = getattr(self, "producer", None)
+        for op in ("flush", "close"):
+            fn = getattr(producer, op, None)
+            if callable(fn):
+                try:
+                    fn(timeout=3)
+                except Exception:
+                    pass
+        self.log("WM_Central detenido.")
 
 
 # ==============================================================================
