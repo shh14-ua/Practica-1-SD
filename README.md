@@ -286,6 +286,41 @@ python WM_WS/WM_WS_E.py <IP_KAFKA>:9092 localhost:6001
 
 ---
 
+## Despliegue automatizado en los PCs del laboratorio (`deploy/lab.sh`)
+
+Con la parte Cloud ya desplegada en AWS, cada PC del laboratorio se prepara y arranca con uno o dos comandos. Todo se ejecuta con Docker (reutiliza `docker_run.sh` y la imagen `wm_app`), sin IDE ni SSH.
+
+```bash
+git clone https://github.com/shh14-ua/Practica-1-SD.git && cd Practica-1-SD    # o, si ya existe: git pull
+
+# PC 1 (WM_W + operarios FO-01 y FO-02)
+./deploy/lab.sh setup pc1      # 1ª vez: pide el WM_WEATHER_TOKEN (el de AWS) y la API key de OpenWeather
+./deploy/lab.sh pc1 up
+
+# PC 2 (estaciones WS-01 y WS-02: Monitor + Engine)
+./deploy/lab.sh setup pc2      # 1ª vez: descarga y verifica los certificados públicos de AWS
+./deploy/lab.sh pc2 up
+```
+
+- **Configuración** (`deploy/lab.conf`, sin secretos): IPs y puertos de AWS, huellas SHA-256 autorizadas de los certificados, estaciones (ID, ubicación, puerto local) y operarios. Para cambios locales cree `deploy/lab.local.conf` (no versionado) con solo las variables a sustituir; así un `git pull` nunca pisa la configuración local (el script avisa si `lab.conf` tiene cambios sin versionar).
+- **Certificados**: `setup pc2` obtiene `central_cert.pem` y `registry_cert.pem` del propio servicio TLS (Central :5000, Registry :5500) y **solo los guarda si su huella SHA-256 coincide con la autorizada** en `lab.conf` y su SAN incluye la IP de AWS (fijación de certificado). No se desactiva ninguna validación TLS. Si ya existe un certificado distinto no se sustituye (con `--replace-certs` se sustituye guardando copia `.bak`, y solo si el nuevo está autorizado). Si la IP de AWS cambia y se regeneran los certificados, hay que actualizar las huellas en `lab.conf`.
+- **Secretos** (solo PC 1): se piden sin mostrarlos (`read -s`) y se guardan en `.env` y `WM_W/api_key.txt` con permisos 600 (no versionados). Si ya existen no se vuelven a pedir; un `.env` existente sin el token no se modifica sin confirmación. También se pueden pasar por entorno (`WM_WEATHER_TOKEN`, `OPENWEATHER_API_KEY`).
+- **Comprobación previa** (`./deploy/lab.sh check pc1|pc2`, automática en `up`): certificados autorizados, TLS de Central validado, Registry por HTTPS validado, `GET /api/status` de API_Central y metadatos reales de Kafka (el broker debe anunciar `KAFKA_BOOTSTRAP`). Si algo falla no se arranca nada.
+- **Sin duplicados**: cada componente tiene un contenedor con nombre fijo (`wm_wm_w`, `wm_fo01`, `wm_ws01_m`, `wm_ws01_e`...). `up`/`start` no hace nada si ya está en marcha, lo reanuda (`docker start`) si está detenido y solo lo crea si no existe. En el PC 2 el Engine se arranca cuando su Monitor ya está autenticado.
+- **Persistencia**: `data/certs`, `data/credentials` (credenciales de las WS) y `data/engine_state` sobreviven a `stop`, `down` y reinicios; `down` elimina los contenedores pero nunca `data/`.
+
+| Orden | Efecto |
+|---|---|
+| `./deploy/lab.sh pc2 status` | Estado de los componentes del PC |
+| `./deploy/lab.sh pc2 start ws01-m` | Arranca un componente concreto (útil para lanzarlos uno a uno delante del profesor) |
+| `./deploy/lab.sh pc2 stop ws01-e` / `start ws01-e` | Caída y recuperación de un componente (pruebas de resiliencia) |
+| `./deploy/lab.sh pc2 restart` | Reinicia todos los componentes del PC |
+| `./deploy/lab.sh attach ws01-m` | Menú del componente (`x`, `k`, `s`...). **Salir sin detenerlo: Ctrl-P Ctrl-Q** |
+| `./deploy/lab.sh pc1 terminals` | Abre un terminal con el menú de cada componente (si hay `gnome-terminal`) |
+| `./deploy/lab.sh pc2 down` | Detiene y elimina los contenedores (conserva `data/`) |
+
+Componentes: PC 1 → `wm-w`, `fo01`, `fo02`; PC 2 → `ws01-m`, `ws01-e`, `ws02-m`, `ws02-e`. Si el usuario del laboratorio no pertenece al grupo `docker`, ejecute los comandos con `sudo`. Cada componente sigue pudiéndose lanzar a mano con `./docker_run.sh` como antes.
+
 ## Verificación y Pruebas Automatizadas
 
 Pruebas de API_Central, WM_W y el Front (HTTP, Registry HTTPS y Node.js reales; Kafka simulado):

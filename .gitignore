@@ -34,6 +34,10 @@ WM_Central/certs/central_cert.pem
 
 # Secretos de despliegue (tokens de API_Central): solo se versiona .env.example
 .env
+.env.tmp.*
+
+# Configuración local del despliegue en el laboratorio (sustituye valores de deploy/lab.conf)
+deploy/lab.local.conf
 
 # API Key de OpenWeather (WM_W la lee de este fichero si existe)
 WM_W/api_key.txt
