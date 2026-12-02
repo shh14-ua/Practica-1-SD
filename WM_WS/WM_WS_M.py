@@ -94,9 +94,21 @@ class WSMonitor:
         self.leak_reason: str = "NO_ENGINE"
         self.central_blocked: bool = False
         self.engine_block_synced: Optional[bool] = None
+        # True mientras Central y esta WS no se entienden por discrepancia de la clave simétrica
+        # (BAD_KEY): se informa al Engine y se limpia con el primer intercambio correcto. Nunca se
+        # cambia ni se renueva la clave automáticamente por este motivo.
+        self.channel_bad_key: bool = False
+        self._log_ts: dict = {}
 
     def log(self, msg: str):
         print(f"[{time.strftime('%H:%M:%S')}] [MONITOR {self.ws_id}] {msg}", flush=True)
+
+    def _log_throttled(self, key: str, msg: str, interval: float = 10.0):
+        """Muestra un aviso repetitivo (p. ej. en cada reintento de conexión) como máximo cada 'interval' s."""
+        now = time.time()
+        if now - self._log_ts.get(key, 0.0) >= interval:
+            self._log_ts[key] = now
+            self.log(msg)
 
     # --------------------------------------------------------------------------
     # 1. REGISTRO SEGURO EN WM_REGISTRY (HTTPS / REST)
@@ -232,9 +244,11 @@ class WSMonitor:
             except Exception: pass
         self.central_sock = None
 
-    def ensure_central_connection(self, manual: bool = False) -> bool:
+    def ensure_central_connection(self, manual: bool = False, _renewed: bool = False) -> bool:
         """Conecta por TLS con Central y se autentica con la credencial del Registry.
-        Tras una revocación de claves solo se re-autentica desde el menú (manual=True: opciones 'k' o 'a')."""
+        Tras una revocación de claves solo se re-autentica desde el menú (manual=True: opciones 'k' o 'a').
+        Si Central indica TOKEN_EXPIRED (y no hay revocación) renueva la credencial una vez en WM_Registry
+        presentando la actual y reintenta la autenticación (_renewed evita bucles)."""
         with self.central_lock:
             if self.central_sock is not None and self.symmetric_key is not None:
                 return True
@@ -277,8 +291,29 @@ class WSMonitor:
                     return False
 
                 if not resp.startswith("STATUS#OK#"):
-                    self.log(f"Central DENEGÓ la autenticación: {resp}")
                     sock.close()
+                    code = resp.split("#")[2] if resp.startswith("STATUS#KO#") and resp.count("#") >= 3 else ""
+                    if code == "TOKEN_EXPIRED":
+                        # Caducidad simple del token: Central ya ha descartado una revocación (prevalece
+                        # REVOKED), pero se comprueba también aquí: nunca se renueva tras una revocación.
+                        if self.key_revoked or self.deregistered or _renewed:
+                            self._log_throttled("auth_expired", "Central DENEGÓ la autenticación: token caducado "
+                                                "en WM_Registry. Use la opción 'r' para renovar la credencial.")
+                            return False
+                        self.log("Token caducado en WM_Registry. Renovando la credencial automáticamente...")
+                        if not self.register_in_registry():
+                            return False
+                        self.log("Credencial renovada. Reintentando la autenticación en WM_Central...")
+                        return self.ensure_central_connection(manual=manual, _renewed=True)
+                    if code == "REGISTRY_UNAVAILABLE":
+                        self._log_throttled("auth_registry", "WM_Registry no responde: Central no puede verificar "
+                                            "la credencial. Reintentando...")
+                    elif code == "INVALID_CREDENTIAL":
+                        self._log_throttled("auth_invalid", "Central DENEGÓ la autenticación: credencial inválida "
+                                            "o estación no registrada en WM_Registry. Use la opción 'r' para "
+                                            "darse de alta.")
+                    else:
+                        self._log_throttled("auth_other", f"Central DENEGÓ la autenticación: {resp}")
                     return False
 
                 parts = resp.split("#")
@@ -291,6 +326,7 @@ class WSMonitor:
 
                 self.symmetric_key = parts[2].strip()
                 self.key_revoked = False
+                self.channel_bad_key = False
                 self.log(f"Autenticado en Central (canal TLS) con éxito. Clave simétrica única recibida "
                          f"({mask_secret(self.symmetric_key)})")
                 self.central_sock = sock
@@ -337,13 +373,19 @@ class WSMonitor:
                     if decrypted is not None:
                         resp = decrypted
                     else:
+                        self.channel_bad_key = True
                         self.log("Mensajes con WM_Central no comprensibles. Error al descifrar respuesta de Central (discrepancia de clave simétrica).")
                         return False
 
                 # Detección de fallo de integridad / clave distinta reportado por Central
                 if "Fallo de integridad" in resp or "Mensajes no comprensibles" in resp:
+                    self.channel_bad_key = True
                     self.log(f"Mensajes con WM_Central no comprensibles. Central rechazó la trama por discrepancia de clave simétrica ({resp}).")
                     return False
+
+                if self.channel_bad_key:
+                    self.channel_bad_key = False
+                    self.log("Comunicación cifrada con WM_Central restablecida: la clave simétrica vuelve a coincidir.")
 
                 # Detección de revocación de claves por supuesta vulnerabilidad (Release 2)
                 if "REVOKED" in resp:
@@ -352,6 +394,7 @@ class WSMonitor:
                     self.symmetric_key = None
                     self._saved_good_key = None
                     self.key_revoked = True
+                    self.channel_bad_key = False
                     self.central_blocked = True
                     self._close_central_sock()
                     self._send_key_to_engine()  # CLEAR_KEY: el Engine deja de usar la clave revocada
@@ -417,8 +460,15 @@ class WSMonitor:
                 except Exception:
                     pass
 
+    def _central_flag(self, central_ok: bool) -> str:
+        """Estado del enlace con Central para el Engine: OK, NO_CENTRAL o BAD_KEY (conectado pero
+        con mensajes no comprensibles por discrepancia de la clave simétrica)."""
+        if not central_ok:
+            return "NO_CENTRAL"
+        return "BAD_KEY" if self.channel_bad_key else "OK"
+
     def _build_health_cmd(self, central_ok: bool) -> str:
-        base_flag = "OK" if central_ok else "NO_CENTRAL"
+        base_flag = self._central_flag(central_ok)
         if self.engine_block_synced != self.central_blocked:
             if self.central_blocked:
                 return f"HEALTH#{base_flag}#BLOCKED"
@@ -431,7 +481,7 @@ class WSMonitor:
             if self.engine_sock is None or self.engine_block_synced == self.central_blocked:
                 return
             try:
-                cmd = f"HEALTH#{'OK' if central_ok else 'NO_CENTRAL'}#{'BLOCKED' if self.central_blocked else 'ACTIVE'}"
+                cmd = f"HEALTH#{self._central_flag(central_ok)}#{'BLOCKED' if self.central_blocked else 'ACTIVE'}"
                 request_socket(self.engine_sock, cmd)
                 self.engine_block_synced = self.central_blocked
             except (OSError, ConnectionError):

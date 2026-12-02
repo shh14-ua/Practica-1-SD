@@ -15,6 +15,9 @@ WM_WS/.credentials
 WM_WS/.engine_state
 **/.env
 **/.env.*
+!.env.example
+# API Key de OpenWeather: WM_W la lee del volumen montado, nunca de la imagen
+WM_W/api_key.txt
 
 # Control de versiones, entornos virtuales y configuración local
 .git

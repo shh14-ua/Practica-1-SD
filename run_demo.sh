@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
 # Script interactivo de ayuda para arrancar módulos de prueba (Release 1 & Release 2)
 
-export WM_ADMIN_TOKEN="${WM_ADMIN_TOKEN:-admin-2627}"
-export WM_WEATHER_TOKEN="${WM_WEATHER_TOKEN:-weather-2627}"
+# Secretos: se toman del entorno o de un fichero .env local (no versionado; ver .env.example).
+# No hay valores por defecto: sin ellos no arrancan WM_Central, WM_W ni el stack Docker Compose.
+if [ -f .env ]; then
+  set -a; . ./.env; set +a
+fi
+
+require_secret() {
+  if [ -z "${!1}" ]; then
+    echo "ERROR: falta la variable $1. Defínala en el entorno o en .env (ver .env.example)." >&2
+    exit 1
+  fi
+}
+
 PYTHON_BIN=".venv/bin/python"
 if [ ! -x "$PYTHON_BIN" ]; then
   PYTHON_BIN="python3"
@@ -10,7 +21,7 @@ fi
 
 echo "=================================================================="
 echo " WaterManagement — Lanzador Rápido de Módulos (Release 2)"
-echo " Tokens activos: WM_ADMIN_TOKEN=$WM_ADMIN_TOKEN | WM_WEATHER_TOKEN=$WM_WEATHER_TOKEN"
+echo " Tokens: WM_ADMIN_TOKEN $([ -n "$WM_ADMIN_TOKEN" ] && echo definido || echo 'NO definido') | WM_WEATHER_TOKEN $([ -n "$WM_WEATHER_TOKEN" ] && echo definido || echo 'NO definido')"
 echo "=================================================================="
 echo " 1) Levantar broker Apache Kafka (Docker)"
 echo " 2) Lanzar WM_Registry (HTTPS REST API :5500)"
@@ -35,12 +46,14 @@ case $opcion in
     $PYTHON_BIN WM_Registry/WM_Registry.py 5500
     ;;
   3)
+    require_secret WM_ADMIN_TOKEN; require_secret WM_WEATHER_TOKEN
     $PYTHON_BIN WM_Central/WM_Central.py 5000 localhost:9092 --web-port 8080
     ;;
   4)
     node front/server.js 3000 http://localhost:8080
     ;;
   5)
+    require_secret WM_WEATHER_TOKEN
     $PYTHON_BIN WM_W/WM_W.py http://localhost:8080
     ;;
   6)
@@ -56,8 +69,9 @@ case $opcion in
     $PYTHON_BIN WM_FO/WM_FO.py localhost:9092 FO-01 --file WM_FO/operaciones.txt
     ;;
   10)
+    require_secret WM_ADMIN_TOKEN; require_secret WM_WEATHER_TOKEN
     docker compose up -d
-    echo "Servicios Cloud activos. Dashboard Front en http://localhost:3000 (Token Admin: $WM_ADMIN_TOKEN)"
+    echo "Servicios Cloud activos. Dashboard Front en http://localhost:3000 (el token de administración se pide en el navegador)"
     ;;
   11)
     docker compose down

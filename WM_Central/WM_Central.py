@@ -508,14 +508,17 @@ class WMCentral:
             "registry_checked_at": self.registry_checked_at,
         }
 
-    def verify_registry_credential(self, ws_id: str, credential: str) -> bool:
-        """Verifica si la credencial de una estación es válida consultando WM_Registry."""
+    # Motivos de check_registry_credential(): VALID, EXPIRED (token caducado, renovable por la WS con su
+    # credencial actual), INVALID / NOT_REGISTERED / INACTIVE (credencial no válida) y UNAVAILABLE
+    # (WM_Registry no responde: no se puede verificar y se deniega).
+    def check_registry_credential(self, ws_id: str, credential: str) -> str:
+        """Clasifica la credencial de una estación consultando WM_Registry (BD local o API HTTPS)."""
         clean_id = ws_id.strip().upper()
         clean_cred = credential.strip()
         if not clean_cred:
-            return False
+            return "INVALID"
 
-        # 1. Consulta directa a la BD de Registry si existe localmente
+        # 1. Consulta directa a la BD de Registry si existe localmente (concluyente si la WS figura en ella)
         if os.path.isfile(self.registry_db_path):
             try:
                 with sqlite3.connect(self.registry_db_path, check_same_thread=False) as reg_db:
@@ -530,14 +533,17 @@ class WMCentral:
                             "SELECT credential, NULL AS expires_at, status FROM registry_stations WHERE id = ?", (clean_id,)
                         ).fetchone()
                     if row and row["status"] == "ACTIVE":
+                        # Igual que WM_Registry: EXPIRED solo si la credencial coincide con la vigente
+                        if not hmac.compare_digest(row["credential"].encode("utf-8"), clean_cred.encode("utf-8")):
+                            return "INVALID"
                         exp = row["expires_at"]
                         if exp:
                             try:
                                 if datetime.now() > datetime.fromisoformat(exp):
-                                    return False
+                                    return "EXPIRED"
                             except ValueError:
                                 pass
-                        return hmac.compare_digest(row["credential"].encode("utf-8"), clean_cred.encode("utf-8"))
+                        return "VALID"
             except Exception:
                 pass
 
@@ -553,13 +559,58 @@ class WMCentral:
             req = urllib.request.Request(url, data=req_data, headers={"Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(req, context=ctx, timeout=2.5) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
-                return bool(res.get("valid", False))
+                if res.get("valid", False):
+                    return "VALID"
+                reason = str(res.get("reason") or "INVALID").upper()
+                return reason if reason in ("EXPIRED", "INVALID", "NOT_REGISTERED", "INACTIVE") else "INVALID"
         except Exception as exc:
             # Sin respuesta verificable del Registry se deniega (no hay aceptación por defecto)
-            self.log(f"No se pudo verificar la credencial de {clean_id} en WM_Registry ({exc}). Acceso denegado.",
-                     ws_id=clean_id)
+            self.log(f"WM_Registry no responde: no se pudo verificar la credencial de {clean_id} ({exc}). "
+                     f"Acceso denegado.", ws_id=clean_id)
+        return "UNAVAILABLE"
 
-        return False
+    def verify_registry_credential(self, ws_id: str, credential: str) -> bool:
+        """Verifica si la credencial de una estación es válida (vigente) en WM_Registry."""
+        return self.check_registry_credential(ws_id, credential) == "VALID"
+
+    def _reject_if_revoked_credential(self, st_id: str, cred_fp: str, client_ip: str) -> Optional[str]:
+        """Devuelve la respuesta STATUS#REVOKED si la credencial presentada es la invalidada por una
+        revocación de claves de la estación (regla de recuperación exclusiva con la opción 'k')."""
+        with self.lock:
+            st_prev = self.stations.get(st_id)
+            revoked_fp = self._revoked_cred_fp.get(st_id)
+            if not (st_prev and st_prev.get("keys_revoked") and revoked_fp is not None
+                    and hmac.compare_digest(cred_fp, revoked_fp)):
+                return None
+        self.audit_event(
+            st_id, client_ip, "REJECTED_REVOKED",
+            f"Autenticación DENEGADA para {st_id}: credencial invalidada por la revocación de claves.",
+            "Se requiere renovar la credencial en WM_Registry (opción 'k' del Monitor)"
+        )
+        self.log(f"Autenticación DENEGADA para {st_id}: claves revocadas, se requiere "
+                 f"credencial renovada", ws_id=st_id)
+        return ("STATUS#REVOKED#Claves revocadas por Central: renueve la credencial en "
+                "WM_Registry y re-autentiquese (opcion k del Monitor)")
+
+    def _deny_registry_auth(self, st_id: str, client_ip: str, reason: str) -> str:
+        """Audita y responde una autenticación denegada por WM_Registry según el motivo."""
+        if reason == "EXPIRED":
+            code = "TOKEN_EXPIRED"
+            desc = f"Autenticación DENEGADA para {st_id}: token caducado en WM_Registry."
+            resp = "Token caducado en WM_Registry: renueve la credencial"
+        elif reason == "UNAVAILABLE":
+            code = "REGISTRY_UNAVAILABLE"
+            desc = f"Autenticación DENEGADA para {st_id}: WM_Registry no responde, credencial no verificable."
+            resp = "WM_Registry no responde: no se puede verificar la credencial"
+        else:
+            code = "INVALID_CREDENTIAL"
+            detail = {"NOT_REGISTERED": "estación no registrada", "INACTIVE": "estación dada de baja"}.get(
+                reason, "credencial inválida")
+            desc = f"Autenticación DENEGADA para {st_id}: {detail} en WM_Registry."
+            resp = "Autenticacion denegada: credencial invalida o no registrada en Registry"
+        self.audit_event(st_id, client_ip, "AUTH_FAILED", desc, f"Motivo: {code}")
+        self.log(desc, ws_id=st_id)
+        return f"STATUS#KO#{code}#{resp}"
 
     def revoke_station_keys(self, ws_id: str, source_ip: str = "CENTRAL", origin_note: str = "") -> bool:
         """Revoca las claves simétricas de una estación ante supuesta vulnerabilidad.
@@ -1047,33 +1098,30 @@ class WMCentral:
                             f"Comando recibido: {cmd}"
                         )
                         self.log(f"Autenticación DENEGADA para {st_id}: solicitud sin credencial", ws_id=st_id)
-                        return "STATUS#KO#Autenticacion denegada: se requiere la credencial emitida por WM_Registry"
-
-                    # Verificación obligatoria contra WM_Registry (Release 2), fuera del lock global
-                    # para no bloquear la Central mientras se consulta el Registry.
-                    if not self.verify_registry_credential(st_id, cred):
-                        self.audit_event(
-                            st_id, client_ip, "AUTH_FAILED",
-                            f"Autenticación DENEGADA para {st_id}: credencial inválida o no registrada en Registry."
-                        )
-                        self.log(f"Autenticación DENEGADA para {st_id}: credencial de Registry inválida", ws_id=st_id)
-                        return "STATUS#KO#Autenticacion denegada: credencial invalida o no registrada en Registry"
+                        return ("STATUS#KO#INVALID_CREDENTIAL#Autenticacion denegada: se requiere la credencial "
+                                "emitida por WM_Registry")
 
                     cred_fp = key_fingerprint(cred)
+                    # 1º La revocación prevalece sobre cualquier otro motivo: una credencial invalidada por
+                    # la revocación de claves recibe siempre REVOKED (aunque además haya caducado), de modo
+                    # que el Monitor nunca la renueva automáticamente y solo se recupera con la opción 'k'.
+                    revoked_resp = self._reject_if_revoked_credential(st_id, cred_fp, client_ip)
+                    if revoked_resp:
+                        return revoked_resp
+
+                    # 2º Verificación obligatoria contra WM_Registry (Release 2), fuera del lock global
+                    # para no bloquear la Central mientras se consulta el Registry.
+                    reg_reason = self.check_registry_credential(st_id, cred)
+                    if reg_reason != "VALID":
+                        return self._deny_registry_auth(st_id, client_ip, reg_reason)
+
                     with self.lock:
                         st_prev = self.stations.get(st_id)
-                        if (st_prev and st_prev.get("keys_revoked")
-                                and self._revoked_cred_fp.get(st_id) is not None
-                                and hmac.compare_digest(cred_fp, self._revoked_cred_fp[st_id])):
-                            self.audit_event(
-                                st_id, client_ip, "REJECTED_REVOKED",
-                                f"Autenticación DENEGADA para {st_id}: credencial invalidada por la revocación de claves.",
-                                "Se requiere renovar la credencial en WM_Registry (opción 'k' del Monitor)"
-                            )
-                            self.log(f"Autenticación DENEGADA para {st_id}: claves revocadas, se requiere "
-                                     f"credencial renovada", ws_id=st_id)
-                            return ("STATUS#REVOKED#Claves revocadas por Central: renueve la credencial en "
-                                    "WM_Registry y re-autentiquese (opcion k del Monitor)")
+                        # Se repite la comprobación bajo el lock: la revocación pudo producirse mientras
+                        # se consultaba el Registry
+                        revoked_resp = self._reject_if_revoked_credential(st_id, cred_fp, client_ip)
+                        if revoked_resp:
+                            return revoked_resp
 
                         # Generamos clave de cifrado simétrico ÚNICA para esta WS
                         sym_key = generate_symmetric_key()
@@ -1083,10 +1131,15 @@ class WMCentral:
                         station_id = st_id
                         old_sock = self.station_sockets.get(st_id)
                         if old_sock is not None and old_sock is not conn:
+                            # Solo se despierta al hilo que atiende la conexión anterior: shutdown() corta
+                            # el socket sin liberar su descriptor, y ese hilo lo cierra en su 'finally'.
+                            # Cerrarlo aquí (close) liberaría el descriptor mientras el otro hilo aún lo
+                            # usa; el sistema podría reasignarlo (p. ej. a central.db) y el hilo antiguo
+                            # escribiría en él, corrompiendo SQLite.
                             try:
-                                old_sock.close()
-                            except OSError:
-                                pass
+                                old_sock.shutdown(socket.SHUT_RDWR)
+                            except (OSError, ValueError):
+                                pass  # ya desconectado o cerrado por su hilo: nada que hacer
                         self.station_sockets[st_id] = conn
 
                         if st_id not in self.stations:

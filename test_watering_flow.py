@@ -406,8 +406,8 @@ class WaterManagementFlowTests(unittest.TestCase):
             patch.dict(os.environ, {"WM_AUDIT_LOG": os.path.join(self.cred_dir, "audit.log")}),
             patch.object(WM_WS_M.WSMonitor, "register_in_registry",
                          lambda mon: self.registry.register(mon)),
-            patch.object(WM_Central.WMCentral, "verify_registry_credential",
-                         lambda cen, ws_id, cred: self.registry.verify(cen, ws_id, cred)),
+            patch.object(WM_Central.WMCentral, "check_registry_credential",
+                         lambda cen, ws_id, cred: "VALID" if self.registry.verify(cen, ws_id, cred) else "INVALID"),
             # Canal TLS Central <-> Monitor: los sockets en memoria del arnés no pueden negociar TLS,
             # así que solo se sustituye el envoltorio TLS (el protocolo de tramas, la autenticación y
             # el cifrado simétrico se ejecutan igual). El TLS real se prueba en test_tls_central.py.

@@ -63,6 +63,8 @@ class WSEngine:
         self.is_ko = False  # Simulación de avería
         self.monitor_connected = False
         self.central_connected = True
+        # Discrepancia de clave simétrica con Central notificada por el Monitor (HEALTH#BAD_KEY)
+        self.central_bad_key = False
         self.symmetric_key: Optional[str] = None  # Clave simétrica para cifrado (Release 2)
         self._last_cmd_seq = 0   # último seq de orden aceptado con la clave vigente
         self._last_evt_seq = 0   # último seq de evento emitido
@@ -307,14 +309,29 @@ class WSEngine:
                 if len(parts) >= 2:
                     central_flag = parts[1].strip().upper()
                     if central_flag == "NO_CENTRAL":
+                        self.central_bad_key = False
                         if self.central_connected:
                             self.central_connected = False
                             self.log(
                                 "ERROR: Imposible conectar con WM_Central. "
                                 "El riego en curso continuará hasta finalizar, pero no se admitirán nuevos riegos."
                             )
+                    elif central_flag == "BAD_KEY":
+                        # Conectado, pero Central no entiende los mensajes (clave simétrica distinta en un
+                        # extremo). La clave no se cambia aquí: se recupera cuando vuelva a coincidir.
+                        if not self.central_bad_key:
+                            self.central_bad_key = True
+                            self.central_connected = False
+                            self.log(
+                                "ERROR: Mensajes con WM_Central no comprensibles (la clave simétrica no coincide). "
+                                "El riego en curso continuará hasta finalizar, pero no se admitirán nuevos riegos."
+                            )
                     elif central_flag == "OK":
-                        if not self.central_connected:
+                        if self.central_bad_key:
+                            self.central_bad_key = False
+                            self.central_connected = True
+                            self.log("Comunicación cifrada con WM_Central restablecida: mensajes comprensibles de nuevo.")
+                        elif not self.central_connected:
                             self.central_connected = True
                             self.log("Conexión con WM_Central restablecida.")
 

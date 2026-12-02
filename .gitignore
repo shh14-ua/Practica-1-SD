@@ -32,6 +32,12 @@ WM_Central/certs/*_key.pem
 WM_Registry/certs/registry_cert.pem
 WM_Central/certs/central_cert.pem
 
+# Secretos de despliegue (tokens de API_Central): solo se versiona .env.example
+.env
+
+# API Key de OpenWeather (WM_W la lee de este fichero si existe)
+WM_W/api_key.txt
+
 # Credenciales locales de las estaciones (WM_WS_M)
 WM_WS/.credentials/
 

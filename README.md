@@ -118,6 +118,16 @@ El enunciado establece el siguiente esquema mixto de distribución:
 ### 1. Sistemas en Cloud (Railway / AWS Labs / Docker)
 Incluye `WM_Central`, `API_Central`, `BD SQLite`, `KAFKA`, `Front (Web)` y `WM_Registry`.
 
+**Paso 1.0 — Secretos del despliegue (obligatorio):**
+Los tokens de API_Central no tienen valores por defecto. Cree un fichero `.env` (no versionado) a partir de la plantilla y rellene cada valor con uno aleatorio propio:
+```bash
+cp .env.example .env
+python3 -c "import secrets; print(secrets.token_urlsafe(24))"   # genere un valor para cada token
+```
+- `WM_ADMIN_TOKEN` y `WM_WEATHER_TOKEN` son obligatorios: si faltan, `docker compose`, `docker_run.sh` (modos `central` y `weather`) y `run_demo.sh` se niegan a arrancar con un mensaje de error. `WM_WEATHER_TOKEN` debe tener el mismo valor en la máquina Cloud y en el PC de WM_W.
+- Los tres scripts leen `.env` automáticamente. Nunca se versionan `.env` ni `WM_W/api_key.txt` (están en `.gitignore` y `.dockerignore`).
+- No reutilice valores publicados en versiones anteriores del repositorio.
+
 Para desplegar todo el núcleo con Docker Compose:
 ```bash
 docker compose up -d
@@ -144,7 +154,7 @@ python WM_Central/WM_Central.py 5000 localhost:9092 --web-port 8080 --san <HOST_
 - Al arrancar se genera (si no existe) un certificado autofirmado RSA-2048 en `WM_Central/certs/central_cert.pem` y su clave privada `central_key.pem` (permisos 0600, excluida de Git). Rutas configurables con `--cert` y `--key`.
 - `--san` (o `$WM_CENTRAL_SAN`) añade, separados por comas, los nombres DNS/IP con los que los Monitores contactan con Central (p. ej. el host público del despliegue cloud). Siempre se incluyen `localhost`, `central` y `127.0.0.1`. Si se añade un nombre nuevo, el certificado se regenera y hay que volver a copiarlo a los Monitores.
 - Copie `central_cert.pem` (nunca la clave) a las máquinas de los Monitores.
-- Secretos de API_Central (variables de entorno del despliegue, p. ej. en Railway o en `docker compose`; nunca en el repositorio):
+- Secretos de API_Central (variables de entorno o fichero `.env` del despliegue, ver Paso 1.0; nunca en el repositorio):
   - `WM_ADMIN_TOKEN`: token de administración para las acciones de control por la API (regar, bloquear, activar, revocar claves, alta de WS). Solo las peticiones directas desde la propia máquina de Central están exentas; las que llegan a través del Front siempre lo requieren.
   - `WM_WEATHER_TOKEN`: secreto compartido con WM_W. Sin él configurado, Central rechaza todas las notificaciones climáticas.
 - Central consulta cada 10 s a WM_Registry (`GET /api/stations` por HTTPS, validando su certificado con `$WM_REGISTRY_CA`) qué WS están dadas de alta, para mostrar su estado de registro.
@@ -189,7 +199,7 @@ WM_WEATHER_TOKEN=<secreto compartido con Central> python WM_W/WM_W.py http://<IP
 ```
 - Realiza consultas cada 4 segundos a OpenWeather y en cada ciclo envía a Central el estado climático actual de cada WS (`PUT /api/weather/{ws}`), aunque no cambie: así Central recupera las alertas si se reinicia. Al volver el clima favorable cancela la alerta (`DELETE /api/weather/{ws}/alert`).
 - Sin `WM_WEATHER_TOKEN` no arranca. Como el secreto viaja en una cabecera, en el despliegue use una URL `https://` de API_Central cuando esté disponible (p. ej. la que proporciona Railway).
-- Clave de OpenWeather: variable `OPENWEATHER_API_KEY`, opción `--key` o comando `k` del menú (no se guarda ni aparece en los logs).
+- Clave de OpenWeather: variable `OPENWEATHER_API_KEY`, opción `--key`, fichero `WM_W/api_key.txt` (o `--key-file`; no versionado ni copiado a la imagen Docker: `docker_run.sh weather` monta `WM_W/` como volumen) o comando `k` del menú (no se guarda ni aparece en los logs).
 - Ciudades: comando `c <WS> <ciudad>` del menú o edición del fichero de ciudades (`--cities`, por defecto `WM_W/ciudades.json`); los cambios del fichero se aplican en el siguiente ciclo sin reiniciar (si el fichero no es válido se mantiene la configuración anterior). Simulación: `f <WS> [temp]` (helada), `r <WS>` (lluvia), `ok <WS> [temp]` (clima favorable).
 - En cada ciclo hace una única consulta concurrente por ciudad distinta (las WS de la misma ciudad comparten el resultado), con un límite de espera de 3 s por consulta: una ciudad lenta no retrasa a las demás.
 - Si OpenWeather no da un dato válido (clave no válida, ciudad inexistente, límite superado `429`, sin red o respuesta no válida) **no se inventan datos ni se cancelan alertas**: no se envía nada para esa WS y Central conserva el último estado real. Cada fallo se registra una vez, al producirse, y su recuperación al volver a responder.
@@ -214,6 +224,18 @@ python WM_WS/WM_WS_M.py 6001 <IP_CENTRAL>:5000 WS-01 --loc "River Park" --regist
 - Se conecta a `WM_Central` por TLS validando su certificado (`--central-ca` o `$WM_CENTRAL_CA`; por defecto `WM_Central/certs/central_cert.pem`). `<IP_CENTRAL>` debe figurar en el SAN del certificado de Central.
 - Se autentica en `WM_Central` y recibe su clave de cifrado simétrico única.
 - Abre el socket del Engine en el puerto `6001` **solo en la interfaz local (127.0.0.1)**: por él viaja la clave simétrica, así que el Engine debe ejecutarse en la misma máquina que su Monitor y conectarse a `localhost:6001` (con Docker, ambos contenedores con `--network=host`, como en `docker_run.sh`).
+
+**Credenciales (tokens caducables) y motivos de denegación:**
+- WM_Registry emite cada credencial con una caducidad (`--token-ttl` o `$WM_REGISTRY_TOKEN_TTL`, por defecto 3600 s). El Monitor la guarda en `WM_WS/.credentials/<WS>.cred` (o `$WM_WS_CRED_DIR`, permisos 0600). Con Docker, `docker_run.sh monitor` la guarda en el volumen `data/credentials`, de modo que reiniciar el contenedor no pierde la autenticación (sin ella, el Registry rechazaría la nueva alta de una WS ya registrada).
+- Central responde a una autenticación denegada con un motivo explícito, que se muestra en el Monitor, en la consola de Central, en la auditoría (`AUTH_FAILED`, detalle `Motivo: ...`) y en el Front:
+  - `STATUS#REVOKED`: credencial invalidada por una revocación de claves. **Prevalece sobre cualquier otro motivo** (aunque además haya caducado). Solo se recupera con la opción `k` del Monitor.
+  - `STATUS#KO#TOKEN_EXPIRED`: el token ha caducado. El Monitor lo renueva automáticamente una vez en WM_Registry presentando su credencial actual y se vuelve a autenticar (nunca tras una revocación).
+  - `STATUS#KO#INVALID_CREDENTIAL`: credencial inválida o estación no registrada/dada de baja. No hay renovación automática: use la opción `r` del Monitor.
+  - `STATUS#KO#REGISTRY_UNAVAILABLE`: WM_Registry no responde y Central no puede verificar la credencial; el Monitor reintenta y se autentica solo cuando el Registry vuelve.
+
+**Clave simétrica desincronizada (BAD_KEY):**
+- Si la clave de una WS deja de coincidir con la de Central (simulable con la opción `x` del Monitor, que la altera y, pulsada de nuevo, la restaura), Central muestra y audita «Imposible conectar con WS X. Mensajes no comprensibles» (`INTEGRITY_FAIL`), el Monitor «Mensajes con WM_Central no comprensibles» y avisa al Engine (`HEALTH#BAD_KEY`), que muestra el mismo error y no admite nuevos riegos (el riego en curso termina con normalidad).
+- La clave nunca se cambia ni se renueva automáticamente por este motivo. Cuando vuelve a coincidir, Central registra `CHANNEL_RESTORED` y el Monitor y el Engine muestran «Comunicación cifrada con WM_Central restablecida».
 
 **Paso 3.2 — Motor de la Estación (WM_WS_E):**
 ```bash
@@ -255,6 +277,7 @@ Las pruebas del canal TLS entre Central y los Monitores están en `test_tls_cent
 
 ```bash
 python test_tls_central.py
+python test_credential_recovery.py   # tokens caducados, REVOKED/INVALID/REGISTRY_UNAVAILABLE, reinicio del Monitor y BAD_KEY
 ```
 
 El proyecto incluye una suite de pruebas completa en `test_release2.py`:

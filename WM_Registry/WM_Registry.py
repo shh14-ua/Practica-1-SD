@@ -175,18 +175,29 @@ class RegistryDatabase:
                 result.append(item)
             return result
 
-    def verify_credential(self, ws_id: str, credential: str) -> bool:
+    def check_credential(self, ws_id: str, credential: str) -> str:
+        """Clasifica una credencial: VALID, EXPIRED, INVALID, NOT_REGISTERED o INACTIVE.
+        EXPIRED solo se devuelve si la credencial coincide con la vigente (caducidad del token
+        legítimo); una credencial que no coincide es INVALID aunque la vigente haya caducado."""
         clean_id = ws_id.strip().upper()
         clean_cred = credential.strip()
         with self.lock:
             row = self.conn.execute(
                 "SELECT credential, expires_at, status FROM registry_stations WHERE id = ?", (clean_id,)
             ).fetchone()
-            if row and row["status"] == "ACTIVE" and clean_cred:
-                if self._is_expired(row["expires_at"]):
-                    return False
-                return hmac.compare_digest(row["credential"].encode("utf-8"), clean_cred.encode("utf-8"))
-        return False
+        if not row:
+            return "NOT_REGISTERED"
+        if row["status"] != "ACTIVE":
+            return "INACTIVE"
+        if not clean_cred or not hmac.compare_digest(row["credential"].encode("utf-8"),
+                                                     clean_cred.encode("utf-8")):
+            return "INVALID"
+        if self._is_expired(row["expires_at"]):
+            return "EXPIRED"
+        return "VALID"
+
+    def verify_credential(self, ws_id: str, credential: str) -> bool:
+        return self.check_credential(ws_id, credential) == "VALID"
 
 
 class RegistryRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -330,11 +341,15 @@ class RegistryRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"status": "error", "message": "Campos 'id' y 'credential' son obligatorios"})
                 return
 
-            is_valid = reg.db.verify_credential(ws_id, credential)
+            reason = reg.db.check_credential(ws_id, credential)
+            is_valid = reason == "VALID"
             st = reg.db.get_station(ws_id) if is_valid else None
             self._send_json(200, {
                 "status": "ok",
                 "valid": is_valid,
+                # Motivo (VALID, EXPIRED, INVALID, NOT_REGISTERED, INACTIVE): permite a Central
+                # distinguir un token caducado (renovable por la WS) de una credencial inválida
+                "reason": reason,
                 "ws_id": ws_id,
                 "location": st["location"] if st else None
             })

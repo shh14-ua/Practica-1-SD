@@ -13,6 +13,20 @@ fi
 MODO=$1
 shift
 
+# Secretos opcionalmente definidos en un fichero .env local (no versionado; ver .env.example)
+if [ -f .env ]; then
+  set -a; . ./.env; set +a
+fi
+
+# Comprueba que una variable secreta obligatoria esté definida (sin valores por defecto públicos)
+require_secret() {
+  if [ -z "${!1}" ]; then
+    echo "ERROR: falta la variable $1. Defínala en el entorno o en .env (ver .env.example)." >&2
+    echo "       Para generar un valor aleatorio: python3 -c \"import secrets; print(secrets.token_urlsafe(24))\"" >&2
+    exit 1
+  fi
+}
+
 TTY_FLAG="-i"
 if [ -t 0 ]; then
   TTY_FLAG="-it"
@@ -20,11 +34,13 @@ fi
 
 case $MODO in
   central)
+    require_secret WM_ADMIN_TOKEN
+    require_secret WM_WEATHER_TOKEN
     echo "Iniciando WM_Central en contenedor Docker..."
+    # Los secretos se pasan por nombre (-e VAR): su valor no aparece en la línea de comandos
     docker run --rm $TTY_FLAG --network=host \
       -v "$(pwd)/data:/data" \
-      -e WM_ADMIN_TOKEN="${WM_ADMIN_TOKEN:-admin-2627}" \
-      -e WM_WEATHER_TOKEN="${WM_WEATHER_TOKEN:-weather-2627}" \
+      -e WM_ADMIN_TOKEN -e WM_WEATHER_TOKEN \
       -e WM_REGISTRY_CA="/data/certs/registry_cert.pem" \
       $IMAGE_NAME python WM_Central/WM_Central.py 5000 localhost:9092 --web-port 8080 --db /data/central.db \
       --cert /data/certs/central_cert.pem --key /data/certs/central_key.pem "$@"
@@ -37,11 +53,12 @@ case $MODO in
       --cert /data/certs/registry_cert.pem --key /data/certs/registry_key.pem "$@"
     ;;
   weather|wm_w)
+    require_secret WM_WEATHER_TOKEN
     echo "Iniciando WM_W (Weather Control Office) en contenedor Docker..."
+    # WM_W/ se monta como volumen: ciudades.json y api_key.txt (no versionado) se editan en caliente
     docker run --rm $TTY_FLAG --network=host \
       -v "$(pwd)/WM_W:/app/WM_W" \
-      -e WM_WEATHER_TOKEN="${WM_WEATHER_TOKEN:-weather-2627}" \
-      -e OPENWEATHER_API_KEY="${OPENWEATHER_API_KEY:-}" \
+      -e WM_WEATHER_TOKEN -e OPENWEATHER_API_KEY \
       $IMAGE_NAME python WM_W/WM_W.py "$@"
     ;;
   front)
@@ -52,8 +69,13 @@ case $MODO in
     ;;
   monitor)
     echo "Iniciando WM_WS_M (Monitor) en contenedor Docker..."
-    # data/certs (solo lectura) contiene el certificado de Central copiado a esta máquina (--central-ca /data/certs/central_cert.pem)
-    docker run --rm $TTY_FLAG --network=host -v "$(pwd)/data/certs:/data/certs:ro" $IMAGE_NAME python WM_WS/WM_WS_M.py "$@"
+    # data/certs (solo lectura) contiene los certificados de Central y Registry copiados a esta máquina.
+    # data/credentials conserva la credencial emitida por WM_Registry (<ID>.cred, permisos 0600): sin este
+    # volumen, al reiniciar el contenedor se perdería y el Registry rechazaría la nueva alta (403).
+    mkdir -p "$(pwd)/data/credentials" 2>/dev/null || true  # si no se puede, Docker la crea al montar
+    docker run --rm $TTY_FLAG --network=host -v "$(pwd)/data/certs:/data/certs:ro" \
+      -v "$(pwd)/data/credentials:/data/credentials" -e WM_WS_CRED_DIR=/data/credentials \
+      $IMAGE_NAME python WM_WS/WM_WS_M.py "$@"
     ;;
   engine)
     echo "Iniciando WM_WS_E (Engine) en contenedor Docker..."
