@@ -1,472 +1,1070 @@
 <!DOCTYPE html>
 <html lang="es">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Water Management - Panel de Control Central (Release 2)</title>
-  <script src="/config.js"></script>
-  <style>
-    :root {
-      --bg-dark: #0f172a;
-      --card-bg: #1e293b;
-      --card-border: #334155;
-      --text-main: #f8fafc;
-      --text-muted: #94a3b8;
-      --color-primary: #38bdf8;
-      --color-green: #22c55e;
-      --color-red: #ef4444;
-      --color-orange: #f97316;
-      --color-gray: #64748b;
-    }
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WaterManagement — Cuadro de Mandos de Riego Urbano (Release 2)</title>
+<script src="/config.js"></script>
+<style>
+  :root {
+    --bg-base: #090d16;
+    --bg-card: #131b2e;
+    --bg-card-hover: #1b2640;
+    --bg-map: #0b1120;
+    --border-color: #23304c;
+    --text-primary: #f8fafc;
+    --text-muted: #94a3b8;
+    --accent: #38bdf8;
+    --color-available: #22c55e;
+    --color-watering: #22c55e;
+    --color-leak: #ef4444;
+    --color-blocked: #f97316;
+    --color-offline: #64748b;
+  }
 
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    background-color: var(--bg-base);
+    color: var(--text-primary);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
 
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      background: var(--bg-dark);
-      color: var(--text-main);
-      padding: 20px;
-      line-height: 1.5;
-    }
+  /* TOP HEADER (Estética Release 1) */
+  header {
+    background: #0f172a;
+    border-bottom: 1px solid var(--border-color);
+    padding: 12px 24px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 14px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .brand-icon {
+    width: 36px;
+    height: 36px;
+    background: linear-gradient(135deg, #0284c7, #38bdf8);
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 20px;
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.4);
+  }
+  .brand-text h1 {
+    margin: 0;
+    font-size: 1.55rem;
+    font-weight: 700;
+    letter-spacing: -0.5px;
+  }
+  .brand-text span {
+    color: var(--text-muted);
+    font-size: 0.88rem;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+  }
 
-    .container {
-      max-width: 1400px;
-      margin: 0 auto;
-    }
+  /* TABS NAVIGATION */
+  .nav-tabs {
+    display: flex;
+    gap: 5px;
+    background: #090d16;
+    padding: 4px;
+    border-radius: 8px;
+    border: 1px solid var(--border-color);
+    flex-wrap: wrap;
+  }
+  .tab-btn {
+    background: transparent;
+    color: var(--text-primary);
+    border: none;
+    padding: 8px 13px;
+    border-radius: 6px;
+    font-size: 0.92rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .tab-btn:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.05);
+  }
+  .tab-btn.active {
+    background: #0284c7;
+    color: white;
+    box-shadow: 0 2px 8px rgba(2, 132, 199, 0.4);
+  }
+  .tab-counter {
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 10px;
+    background: rgba(239, 68, 68, 0.22);
+    color: #fca5a5;
+    border: 1px solid rgba(239, 68, 68, 0.5);
+    display: none;
+  }
+  .tab-counter.visible { display: inline-block; }
 
-    header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding-bottom: 20px;
-      border-bottom: 1px solid var(--card-border);
-      margin-bottom: 24px;
-      flex-wrap: wrap;
-      gap: 15px;
-    }
+  /* SYSTEM PILLS SUMMARY */
+  .summary-pills {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .pill {
+    padding: 6px 12px;
+    border-radius: 20px;
+    font-size: 0.88rem;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border-color);
+  }
+  .pill-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+  }
+  .dot-available { background: var(--color-available); box-shadow: 0 0 6px var(--color-available); }
+  .dot-watering { background: var(--color-watering); box-shadow: 0 0 8px var(--color-watering); animation: pulse 1s infinite; }
+  .dot-leak { background: var(--color-leak); box-shadow: 0 0 6px var(--color-leak); }
+  .dot-blocked { background: var(--color-blocked); box-shadow: 0 0 6px var(--color-blocked); }
+  .dot-offline { background: var(--color-offline); }
+  .dot-weather { background: #38bdf8; box-shadow: 0 0 6px #38bdf8; }
+  .dot-weather.alert { background: #f43f5e; box-shadow: 0 0 8px #f43f5e; animation: pulse 1.2s infinite; }
 
-    h1 {
-      font-size: 1.6rem;
-      font-weight: 700;
-      color: var(--color-primary);
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(1.3); }
+  }
 
-    .status-badge {
-      font-size: 0.85rem;
-      padding: 4px 12px;
-      border-radius: 9999px;
-      background: #0284c7;
-      color: white;
-      font-weight: 600;
-    }
+  /* GLOBAL INCIDENT BANNER (solo visible si hay avisos críticos de R2 activos) */
+  .global-banner-stack {
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 24px 0 24px;
+  }
+  .global-banner-stack.has-items {
+    display: flex;
+  }
+  .banner-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 14px;
+    border-radius: 8px;
+    font-size: 0.86rem;
+    font-weight: 600;
+    border: 1px solid transparent;
+  }
+  .banner-err {
+    background: rgba(239, 68, 68, 0.14);
+    border-color: rgba(239, 68, 68, 0.45);
+    color: #fecaca;
+  }
+  .banner-warn {
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.45);
+    color: #fde68a;
+  }
+  .banner-info {
+    background: rgba(56, 189, 248, 0.12);
+    border-color: rgba(56, 189, 248, 0.4);
+    color: #bae6fd;
+  }
 
-    .stats-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-      gap: 15px;
-      margin-bottom: 24px;
-    }
+  /* MAIN CONTENT AREA */
+  main {
+    flex: 1;
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+  }
 
-    .stat-card {
-      background: var(--card-bg);
-      border: 1px solid var(--card-border);
-      border-radius: 10px;
-      padding: 16px;
-      text-align: center;
-    }
+  .view-pane {
+    display: none;
+    flex: 1;
+  }
+  .view-pane.active {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
 
-    .stat-val {
-      font-size: 2rem;
-      font-weight: 700;
-      margin-top: 4px;
-    }
+  /* =========================================================================
+     FIGURA 2: VISTA MAPA URBANO (Recuperado de Release 1)
+     ========================================================================= */
+  .map-layout {
+    display: grid;
+    grid-template-columns: 1fr 390px;
+    gap: 20px;
+    flex: 1;
+    min-height: 620px;
+  }
+  @media (max-width: 1100px) {
+    .map-layout { grid-template-columns: 1fr; }
+  }
 
-    .section-title {
-      font-size: 1.25rem;
-      font-weight: 600;
-      margin-bottom: 14px;
-      color: var(--text-main);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
+  .map-canvas-container {
+    background: var(--bg-map);
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    position: relative;
+    overflow: hidden;
+    box-shadow: inset 0 0 80px rgba(0, 0, 0, 0.6);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 540px;
+  }
+  /* Grid pattern in background */
+  .map-grid-bg {
+    position: absolute;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background-image:
+      linear-gradient(rgba(35, 48, 76, 0.25) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(35, 48, 76, 0.25) 1px, transparent 1px);
+    background-size: 40px 40px;
+    pointer-events: none;
+  }
 
-    .card {
-      background: var(--card-bg);
-      border: 1px solid var(--card-border);
-      border-radius: 10px;
-      padding: 20px;
-      margin-bottom: 24px;
-      overflow-x: auto;
-    }
+  /* SVG Map Overlay */
+  .map-svg {
+    width: 100%;
+    height: 100%;
+    position: absolute;
+    top: 0; left: 0;
+  }
 
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      text-align: left;
-      font-size: 0.95rem;
-    }
+  .park-boundary {
+    fill: rgba(34, 197, 94, 0.04);
+    stroke: rgba(34, 197, 94, 0.9);
+    stroke-width: 3;
+    stroke-dasharray: 4 4;
+    transition: all 0.3s;
+  }
+  .park-boundary:hover {
+    fill: rgba(34, 197, 94, 0.08);
+    stroke: rgba(34, 197, 94, 0.5);
+  }
+  .park-label {
+    fill: #ffffff;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    pointer-events: none;
+  }
 
-    th {
-      padding: 12px 14px;
-      background: #0f172a;
-      color: var(--text-muted);
-      font-weight: 600;
-      border-bottom: 1px solid var(--card-border);
-      text-transform: uppercase;
-      font-size: 0.8rem;
-      letter-spacing: 0.05em;
-    }
+  /* Map Overlay Pills (WM_W & Legend) */
+  .map-overlay-top {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    z-index: 2;
+    pointer-events: none;
+  }
+  .map-overlay-pill {
+    background: rgba(15, 23, 42, 0.86);
+    border: 1px solid var(--border-color);
+    border-radius: 20px;
+    padding: 5px 12px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    backdrop-filter: blur(4px);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .map-legend {
+    position: absolute;
+    bottom: 12px;
+    left: 12px;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 0.74rem;
+    color: var(--text-muted);
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    z-index: 2;
+    pointer-events: none;
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
 
-    td {
-      padding: 12px 14px;
-      border-bottom: 1px solid var(--card-border);
-    }
+  /* Station Map Marker */
+  .station-node {
+    cursor: pointer;
+    transition: transform 0.2s;
+    transform-origin: center;
+    transform-box: fill-box;
+  }
+  .station-node:hover {
+    transform: scale(1.15);
+  }
+  .marker-glow {
+    animation: ripple 2s infinite ease-out;
+    transform-origin: center;
+  }
+  @keyframes ripple {
+    0% { r: 10px; opacity: 0.8; stroke-width: 3px; }
+    100% { r: 35px; opacity: 0; stroke-width: 1px; }
+  }
 
-    tr:hover td {
-      background: rgba(255, 255, 255, 0.02);
-    }
+  /* MAP SIDEBAR: DETAIL & RECENT EVENTS */
+  .map-sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .panel-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    padding: 20px;
+  }
+  .panel-title {
+    font-size: 0.8rem;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    color: var(--text-muted);
+    margin-top: 0;
+    margin-bottom: 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
 
-    /* Colores oficiales de estado según especificación */
-    .st-disponible {
-      background: #15803d;
-      color: white;
-      font-weight: 700;
-      padding: 4px 10px;
-      border-radius: 6px;
-      display: inline-block;
-    }
+  .selected-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    margin-bottom: 12px;
+  }
+  .selected-id { font-size: 1.5rem; font-weight: 800; }
+  .selected-loc { color: var(--text-muted); font-size: 0.9rem; }
 
-    .st-regando {
-      background: #16a34a;
-      color: white;
-      font-weight: 700;
-      padding: 4px 10px;
-      border-radius: 6px;
-      display: inline-block;
-      animation: blink-animation 1s infinite alternate;
-    }
+  .detail-alert-box {
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+  .detail-alert-box.visible { display: flex; }
 
-    .st-fuga {
-      background: #b91c1c;
-      color: white;
-      font-weight: 700;
-      padding: 4px 10px;
-      border-radius: 6px;
-      display: inline-block;
-    }
+  .status-badge {
+    padding: 4px 12px;
+    border-radius: 20px;
+    font-size: 0.75rem;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    display: inline-block;
+    white-space: nowrap;
+  }
+  .badge-DISPONIBLE { background: rgba(34, 197, 94, 0.15); color: #4ade80; border: 1px solid #22c55e; }
+  .badge-REGANDO {
+    background: rgba(34, 197, 94, 0.2);
+    color: #22c55e;
+    border: 1px solid #22c55e;
+    animation: blink-anim 1s infinite;
+  }
+  .badge-FUGA { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid #ef4444; }
+  .badge-FUERA_DE_SERVICIO { background: rgba(249, 115, 22, 0.2); color: #fb923c; border: 1px solid #f97316; }
+  .badge-DESCONECTADA { background: rgba(100, 116, 139, 0.2); color: #94a3b8; border: 1px solid #64748b; }
 
-    .st-fuera-de-servicio {
-      background: #c2410c;
-      color: white;
-      font-weight: 700;
-      padding: 4px 10px;
-      border-radius: 6px;
-      display: inline-block;
-    }
+  @keyframes blink-anim { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
 
-    .st-desconectada {
-      background: #475569;
-      color: #e2e8f0;
-      font-weight: 600;
-      padding: 4px 10px;
-      border-radius: 6px;
-      display: inline-block;
-    }
+  /* Security / Registry / Weather inline badges */
+  .key-badge {
+    font-size: 0.74rem;
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-weight: 700;
+    display: inline-block;
+  }
+  .key-active { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.5); }
+  .key-revoked { background: rgba(239, 68, 68, 0.18); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.55); }
+  .reg-ok { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; border: 1px solid rgba(2, 132, 199, 0.6); }
+  .reg-pending { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; border: 1px solid rgba(100, 116, 139, 0.5); }
 
-    @keyframes blink-animation {
-      from { opacity: 1; }
-      to { opacity: 0.4; }
-    }
+  .alert-pill {
+    display: inline-block;
+    background: rgba(239, 68, 68, 0.2);
+    color: #fecaca;
+    border: 1px solid rgba(239, 68, 68, 0.6);
+    font-size: 0.74rem;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-radius: 5px;
+    margin-top: 4px;
+  }
+  .warn-pill {
+    display: inline-block;
+    background: rgba(245, 158, 11, 0.18);
+    color: #fde68a;
+    border: 1px solid rgba(245, 158, 11, 0.55);
+    font-size: 0.74rem;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-radius: 5px;
+    margin-top: 4px;
+  }
 
-    .btn {
-      padding: 6px 12px;
-      border-radius: 6px;
-      border: none;
-      cursor: pointer;
-      font-weight: 600;
-      font-size: 0.82rem;
-      transition: all 0.2s ease;
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-    }
+  .audit-action {
+    font-weight: 700;
+    font-size: 0.76rem;
+    padding: 2px 7px;
+    border-radius: 4px;
+    display: inline-block;
+    font-family: monospace;
+  }
+  .act-auth { background: #075985; color: #7dd3fc; }
+  .act-fail { background: #991b1b; color: #fecaca; }
+  .act-revoke { background: #854d0e; color: #fef08a; }
+  .act-weather { background: #1e3a8a; color: #93c5fd; }
 
-    .btn-danger {
-      background: #ef4444;
-      color: white;
-    }
-    .btn-danger:hover { background: #dc2626; }
+  .metrics-box {
+    background: #090d16;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 12px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .metric-item small { color: var(--text-muted); font-size: 0.72rem; display: block; }
+  .metric-item span { font-size: 1.2rem; font-weight: 700; }
 
-    .btn-warning {
-      background: #f59e0b;
-      color: black;
-    }
-    .btn-warning:hover { background: #d97706; }
+  .sub-sensors {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 0.83rem;
+    color: var(--text-muted);
+    border-top: 1px solid var(--border-color);
+    padding-top: 12px;
+    margin-bottom: 14px;
+  }
+  .sensor-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .sensor-val { font-weight: 600; color: var(--text-primary); text-align: right; }
 
-    .btn-success {
-      background: #10b981;
-      color: white;
-    }
-    .btn-success:hover { background: #059669; }
+  .action-buttons {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .btn {
+    padding: 9px 12px;
+    border-radius: 6px;
+    border: none;
+    font-size: 0.84rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.2s;
+    text-align: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+  }
+  .btn-start { background: #15803d; color: white; }
+  .btn-start:hover { background: #16a34a; }
+  .btn-block { background: #c2410c; color: white; }
+  .btn-block:hover { background: #ea580c; }
+  .btn-activate { background: #0284c7; color: white; }
+  .btn-activate:hover { background: #0369a1; }
+  .btn-warning { background: #d97706; color: #090d16; }
+  .btn-warning:hover { background: #f59e0b; }
+  .btn-refresh { background: #334155; color: white; }
+  .btn-refresh:hover { background: #475569; }
+  .btn-sm { padding: 5px 9px; font-size: 0.76rem; }
 
-    .btn-primary {
-      background: #38bdf8;
-      color: #0f172a;
-    }
-    .btn-primary:hover { background: #0ea5e9; }
+  /* EVENTS FEED */
+  .events-feed {
+    max-height: 220px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 0.83rem;
+  }
+  .event-item {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    padding-bottom: 7px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  }
+  .event-time { color: var(--accent); font-family: monospace; font-size: 0.75rem; min-width: 58px; }
+  .event-ws { font-weight: 700; color: #f59e0b; min-width: 50px; }
+  .event-text { color: var(--text-muted); flex: 1; word-break: break-word; }
 
-    .weather-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-      gap: 15px;
-    }
+  /* =========================================================================
+     FIGURA 1: VISTA CUADRO DE MANDOS / TABLA DE ESCRITORIO
+     ========================================================================= */
+  .desktop-layout {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+  .toolbar {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    padding: 12px 18px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .table-container {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    text-align: left;
+  }
+  th {
+    background: #0d1527;
+    color: var(--text-muted);
+    font-size: 0.78rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    padding: 13px 16px;
+    border-bottom: 1px solid var(--border-color);
+    white-space: nowrap;
+  }
+  td {
+    padding: 12px 16px;
+    border-bottom: 1px solid rgba(35, 48, 76, 0.45);
+    font-size: 0.88rem;
+    vertical-align: middle;
+  }
+  tr:hover td {
+    background: rgba(255, 255, 255, 0.025);
+  }
+  .font-mono { font-family: monospace; font-weight: 600; }
 
-    .weather-card {
-      background: #0f172a;
-      border: 1px solid var(--card-border);
-      border-radius: 8px;
-      padding: 14px;
-      position: relative;
-    }
+  .two-col-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+    gap: 20px;
+  }
+  @media (max-width: 600px) {
+    .two-col-grid { grid-template-columns: 1fr; }
+  }
 
-    .weather-card.has-alert {
-      border-color: #ef4444;
-      background: rgba(239, 68, 68, 0.08);
-    }
+  /* CONSOLE & LOG BOX */
+  .console-box {
+    background: #060911;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 12px 14px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.82rem;
+    height: 220px;
+    overflow-y: auto;
+    color: #94a3b8;
+    line-height: 1.5;
+  }
+  .log-line { margin-bottom: 5px; }
+  .log-time { color: #38bdf8; font-weight: 600; }
+  .log-ws { color: #f59e0b; font-weight: 700; }
+  .log-err { color: #fca5a5; background: rgba(239, 68, 68, 0.12); padding: 3px 8px; border-left: 3px solid #ef4444; border-radius: 3px; }
+  .log-warn { color: #fde047; background: rgba(245, 158, 11, 0.12); padding: 3px 8px; border-left: 3px solid #f59e0b; border-radius: 3px; }
+  .log-weather { color: #93c5fd; background: rgba(59, 130, 246, 0.12); padding: 3px 8px; border-left: 3px solid #3b82f6; border-radius: 3px; }
 
-    .alert-pill {
-      display: inline-block;
-      background: #ef4444;
-      color: white;
-      font-size: 0.75rem;
-      font-weight: 700;
-      padding: 2px 8px;
-      border-radius: 4px;
-      margin-top: 6px;
-    }
+  /* WEATHER CARDS (Paleta Release 1) */
+  .weather-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+    gap: 14px;
+  }
+  .weather-card {
+    background: #090d16;
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    padding: 15px;
+    transition: border-color 0.2s, transform 0.2s;
+    cursor: pointer;
+  }
+  .weather-card:hover {
+    border-color: var(--accent);
+    transform: translateY(-1px);
+  }
+  .weather-card.has-alert {
+    border-color: #ef4444;
+    background: rgba(239, 68, 68, 0.08);
+  }
 
-    .log-box {
-      background: #020617;
-      border: 1px solid #1e293b;
-      border-radius: 6px;
-      padding: 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.82rem;
-      max-height: 220px;
-      overflow-y: auto;
-      color: #94a3b8;
-    }
+  /* SUMMARY MINI STATS (for Audit / Weather headers) */
+  .mini-stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 14px;
+  }
+  .mini-stat-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .mini-stat-card small {
+    color: var(--text-muted);
+    font-size: 0.76rem;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    display: block;
+  }
+  .mini-stat-card .mini-val {
+    font-size: 1.55rem;
+    font-weight: 800;
+    margin-top: 4px;
+  }
 
-    .log-line {
-      margin-bottom: 4px;
-    }
+  /* SIMULATOR STYLES */
+  .sim-form {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 15px;
+    margin-bottom: 18px;
+    align-items: flex-end;
+  }
+  .form-group label {
+    display: block;
+    color: var(--text-muted);
+    font-size: 0.8rem;
+    margin-bottom: 6px;
+    font-weight: 600;
+  }
+  .form-control {
+    width: 100%;
+    background: #090d16;
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
+    padding: 10px 14px;
+    border-radius: 6px;
+    font-size: 0.9rem;
+  }
 
-    .key-badge {
-      font-size: 0.75rem;
-      padding: 3px 8px;
-      border-radius: 4px;
-      font-weight: 600;
-      display: inline-block;
-    }
-    .key-active { background: #065f46; color: #6ee7b7; border: 1px solid #059669; }
-    .key-revoked { background: #7f1d1d; color: #fca5a5; border: 1px solid #dc2626; }
-    .reg-ok { background: #0c4a6e; color: #7dd3fc; border: 1px solid #0284c7; }
-    .reg-pending { background: #334155; color: #cbd5e1; border: 1px solid #475569; }
-
-    .audit-action {
-      font-weight: 700;
-      font-size: 0.78rem;
-      padding: 2px 6px;
-      border-radius: 4px;
-      display: inline-block;
-    }
-    .act-auth { background: #075985; color: #7dd3fc; }
-    .act-fail { background: #991b1b; color: #fecaca; }
-    .act-revoke { background: #854d0e; color: #fef08a; }
-    .act-weather { background: #1e3a8a; color: #93c5fd; }
-
-    .two-col-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
-      gap: 20px;
-      margin-bottom: 24px;
-    }
-
-    .log-time { color: #38bdf8; font-weight: 600; }
-    .log-ws { color: #f59e0b; font-weight: 700; }
-    .log-err { color: #fca5a5; background: rgba(239, 68, 68, 0.12); padding: 2px 6px; border-left: 3px solid #ef4444; border-radius: 3px; }
-    .log-warn { color: #fde047; background: rgba(245, 158, 11, 0.12); padding: 2px 6px; border-left: 3px solid #f59e0b; border-radius: 3px; }
-    .log-weather { color: #93c5fd; background: rgba(59, 130, 246, 0.12); padding: 2px 6px; border-left: 3px solid #3b82f6; border-radius: 3px; }
-  </style>
+  /* FOOTER STATUS BAR */
+  footer {
+    background: #0b1120;
+    border-top: 1px solid var(--border-color);
+    padding: 10px 24px;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .conn-pill {
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: white;
+    background: #0284c7;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+</style>
 </head>
 <body>
-  <div class="container">
-    <header>
-      <div>
-        <h1>💧 Red Water Management — Central Dashboard</h1>
-        <div style="color: var(--text-muted); font-size: 0.9rem; margin-top: 4px;">
-          Sistemas Distribuidos | Release 2: Seguridad (HTTPS, Cifrado Simétrico, Auditoría) &amp; API REST
+
+<!-- HEADER (Estilo Práctica 1 + Contadores Release 2) -->
+<header>
+  <div class="brand">
+    <div class="brand-icon">💧</div>
+    <div class="brand-text">
+      <h1>WaterManagement</h1>
+      <span>Red Inteligente de Riego Urbano · Release 2</span>
+    </div>
+  </div>
+
+  <div class="nav-tabs">
+    <button class="tab-btn active" onclick="switchTab('tab-map')">🗺️ Mapa Urbano</button>
+    <button class="tab-btn" onclick="switchTab('tab-table')">📊 Cuadro de Mandos <span id="tab-err-cnt" class="tab-counter">0</span></button>
+    <button class="tab-btn" onclick="switchTab('tab-weather')">🌤️ Clima (WM_W) <span id="tab-weather-cnt" class="tab-counter">0</span></button>
+    <button class="tab-btn" onclick="switchTab('tab-audit')">🛡️ Auditoría</button>
+    <button class="tab-btn" onclick="switchTab('tab-ops')">🧑‍🌾 Operarios (FO)</button>
+    <button class="tab-btn" onclick="switchTab('tab-hist')">📜 Historial BD</button>
+  </div>
+
+  <div class="summary-pills" id="pills-container">
+    <div class="pill"><div class="pill-dot dot-available"></div><span id="cnt-available">0</span> Disp.</div>
+    <div class="pill"><div class="pill-dot dot-watering"></div><span id="cnt-watering">0</span> Regando</div>
+    <div class="pill"><div class="pill-dot dot-leak"></div><span id="cnt-leak">0</span> Fuga</div>
+    <div class="pill"><div class="pill-dot dot-blocked"></div><span id="cnt-blocked">0</span> Fuera Svc.</div>
+    <div class="pill"><div class="pill-dot dot-offline"></div><span id="cnt-offline">0</span> Descon.</div>
+    <div class="pill" title="Alertas meteorológicas activas (WM_W)">
+      <div class="pill-dot dot-weather" id="dot-weather"></div><span id="cnt-weather">0</span> Clima
+    </div>
+  </div>
+</header>
+
+<!-- BANNER GLOBAL DE INCIDENCIAS ACTIVAS (API caída, WM_W sin datos, OpenWeather, channel_error, alertas clima) -->
+<div class="global-banner-stack" id="global-banners"></div>
+
+<!-- MAIN CONTENT -->
+<main>
+
+  <!-- =======================================================================
+       TAB 1: MAPA URBANO INTERACTIVO (FIGURA 2 — PRÁCTICA 1 + DATOS R2)
+       ======================================================================= -->
+  <div id="tab-map" class="view-pane active">
+    <div class="map-layout">
+
+      <!-- Map Canvas -->
+      <div class="map-canvas-container" id="map-container">
+        <div class="map-grid-bg"></div>
+
+        <div class="map-overlay-top">
+          <div class="map-overlay-pill" id="map-wmw-pill">🌤️ WM_W: Sincronizando...</div>
+          <div class="map-overlay-pill" id="map-ops-pill">👷 Operarios FO: 0</div>
+        </div>
+
+        <svg class="map-svg" viewBox="0 0 900 600" id="map-svg">
+          <!-- PARKS ZONES (Exactos de la Práctica 1) -->
+          <!-- River Park (Noroeste) -->
+          <ellipse cx="220" cy="180" rx="170" ry="130" class="park-boundary" />
+          <text x="130" y="80" class="park-label">River Park</text>
+
+          <!-- Riverside Gardens (Noreste) -->
+          <ellipse cx="650" cy="190" rx="180" ry="140" class="park-boundary" />
+          <text x="540" y="80" class="park-label">Riverside Gardens</text>
+
+          <!-- Central Park (Suroeste) -->
+          <ellipse cx="270" cy="430" rx="190" ry="130" class="park-boundary" />
+          <text x="170" y="340" class="park-label">Central Park</text>
+
+          <!-- North Roundabout (Sureste) -->
+          <ellipse cx="680" cy="430" rx="160" ry="120" class="park-boundary" />
+          <text x="570" y="340" class="park-label">North Roundabout</text>
+
+          <!-- Dynamic Station Nodes rendered via JS -->
+          <g id="svg-stations-group"></g>
+        </svg>
+
+        <div class="map-legend">
+          <span class="legend-item"><span class="pill-dot dot-available"></span> Disponible / Regando 💧</span>
+          <span class="legend-item"><span class="pill-dot dot-leak"></span> Fuga</span>
+          <span class="legend-item"><span class="pill-dot dot-blocked"></span> Fuera Svc.</span>
+          <span class="legend-item"><span class="pill-dot dot-offline"></span> Descon.</span>
+          <span class="legend-item">❄️/🌧️ Alerta Clima</span>
+          <span class="legend-item">🔐 Error Canal</span>
         </div>
       </div>
-      <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-        <span id="backendTargetBadge" style="font-size: 0.78rem; color: var(--text-muted); background: #1e293b; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--card-border);">API_Central</span>
-        <span id="connStatus" class="status-badge">Conectando...</span>
-        <span id="clock" style="font-family: monospace; font-size: 1rem; color: var(--color-primary);">--:--:--</span>
-      </div>
-    </header>
 
-    <!-- Resumen de Métricas -->
-    <div class="stats-grid">
-      <div class="stat-card">
-        <div style="color: var(--text-muted); font-size: 0.85rem;">Estaciones Registradas</div>
-        <div id="statTotal" class="stat-val" style="color: var(--color-primary);">0</div>
-      </div>
-      <div class="stat-card">
-        <div style="color: var(--text-muted); font-size: 0.85rem;">En Riego Activo</div>
-        <div id="statWatering" class="stat-val" style="color: var(--color-green);">0</div>
-      </div>
-      <div class="stat-card">
-        <div style="color: var(--text-muted); font-size: 0.85rem;">Incidencias / Fugas</div>
-        <div id="statLeaks" class="stat-val" style="color: var(--color-red);">0</div>
-      </div>
-      <div class="stat-card">
-        <div style="color: var(--text-muted); font-size: 0.85rem;">Fuera de Servicio</div>
-        <div id="statBlocked" class="stat-val" style="color: var(--color-orange);">0</div>
-      </div>
-      <div class="stat-card">
-        <div style="color: var(--text-muted); font-size: 0.85rem;">Operarios (FO)</div>
-        <div id="statOperators" class="stat-val" style="color: #a855f7;">0</div>
-      </div>
-      <div class="stat-card">
-        <div style="color: var(--text-muted); font-size: 0.85rem;">Alertas Clima (WM_W)</div>
-        <div id="statWeather" class="stat-val" style="color: #f43f5e;">0</div>
-      </div>
-    </div>
+      <!-- Map Sidebar (Selected Station Details + Live Events) -->
+      <div class="map-sidebar">
+        <!-- Station Details -->
+        <div class="panel-card" id="detail-card">
+          <div class="panel-title">
+            <span>Detalle de Estación</span>
+            <span id="detail-badge" class="status-badge badge-DESCONECTADA">DESCONECTADA</span>
+          </div>
 
-    <!-- Panel de Estaciones de Riego -->
-    <div class="card">
-      <div class="section-title">
-        <span>Estaciones de Riego (Watering Stations - WS)</span>
-        <span style="font-size: 0.85rem; color: var(--text-muted);">Sondeo en vivo cada 1.5s</span>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th>ID</th>
-            <th>Ubicación</th>
-            <th>Registro (WM_Registry)</th>
-            <th>Activación / Estado</th>
-            <th>Token / Clave Simétrica</th>
-            <th>Caudal</th>
-            <th>Vol. Acumulado</th>
-            <th>Operario FO</th>
-            <th>Acciones Central</th>
-          </tr>
-        </thead>
-        <tbody id="stationsTableBody">
-          <tr><td colspan="9" style="text-align: center; color: var(--text-muted);">Cargando estaciones...</td></tr>
-        </tbody>
-      </table>
-    </div>
+          <div class="selected-header">
+            <div>
+              <div class="selected-id" id="detail-id">WS-01</div>
+              <div class="selected-loc" id="detail-loc">Sin datos</div>
+            </div>
+          </div>
 
-    <!-- Riegos en Curso y Operarios de Campo (FO) -->
-    <div class="two-col-grid">
-      <div class="card" style="margin-bottom: 0;">
-        <div class="section-title">
-          <span>🚿 Riegos en Curso</span>
-          <span id="activeWateringsBadge" style="font-size: 0.82rem; color: var(--color-green);">0 activos</span>
+          <div id="detail-alerts" class="detail-alert-box"></div>
+
+          <div class="metrics-box">
+            <div class="metric-item">
+              <small>CAUDAL ACTUAL</small>
+              <span id="detail-flow">0.0</span> <small style="display:inline;">L/min</small>
+            </div>
+            <div class="metric-item">
+              <small>VOL. ACUMULADO</small>
+              <span id="detail-vol">0.0</span> <small style="display:inline;">L</small>
+            </div>
+            <div class="metric-item" style="grid-column: span 2;">
+              <small>OPERARIO ASIGNADO</small>
+              <span id="detail-op" style="font-size: 1rem;">—</span>
+            </div>
+          </div>
+
+          <div class="sub-sensors">
+            <div class="sensor-row">
+              <span>Caudalímetro:</span>
+              <span class="sensor-val" id="sensor-flow">Operativo (OK)</span>
+            </div>
+            <div class="sensor-row">
+              <span>Detector de fugas:</span>
+              <span class="sensor-val" id="sensor-leak">Sin incidencias (OK)</span>
+            </div>
+            <div class="sensor-row">
+              <span>Electroválvula:</span>
+              <span class="sensor-val" id="sensor-valve">Cerrada</span>
+            </div>
+            <div class="sensor-row">
+              <span>Registro (WM_Registry):</span>
+              <span class="sensor-val" id="detail-registry">—</span>
+            </div>
+            <div class="sensor-row">
+              <span>Clave / Canal Cifrado:</span>
+              <span class="sensor-val" id="detail-security">—</span>
+            </div>
+            <div class="sensor-row">
+              <span>Meteorología (WM_W):</span>
+              <span class="sensor-val" id="detail-weather">Sin datos</span>
+            </div>
+          </div>
+
+          <div style="margin-bottom: 12px; display: flex; gap: 8px; align-items: center;">
+            <label for="detail-duration" style="font-size: 0.8rem; color: var(--text-muted);">Duración:</label>
+            <input type="number" id="detail-duration" value="10" min="2" max="120"
+                   style="width: 72px; background: #090d16; border: 1px solid var(--border-color); color: white; padding: 5px 8px; border-radius: 5px;">
+            <span style="font-size: 0.8rem; color: var(--text-muted);">seg</span>
+          </div>
+
+          <div class="action-buttons">
+            <button class="btn btn-start" onclick="actionStart()">▶ Riego</button>
+            <button class="btn btn-block" onclick="actionBlock()">⏹ Bloquear</button>
+            <button class="btn btn-activate" onclick="actionActivate()">✔ Activar</button>
+            <button class="btn btn-warning" onclick="actionRevokeKeys()" title="Revocar claves simétricas ante supuesta vulnerabilidad">🔑 Restaurar Claves</button>
+          </div>
         </div>
+
+        <!-- Live Events Log -->
+        <div class="panel-card" style="flex: 1;">
+          <div class="panel-title">
+            <span>Eventos Recientes</span>
+            <span style="font-size: 0.75rem; color: var(--accent);">● En vivo</span>
+          </div>
+          <div class="events-feed" id="events-feed">
+            <div style="color: var(--text-muted);">Esperando eventos de Central...</div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- =======================================================================
+       TAB 2: CUADRO DE MANDOS / TABLA DE ESCRITORIO (FIGURA 1 + RELEASE 2)
+       ======================================================================= -->
+  <div id="tab-table" class="view-pane">
+    <div class="desktop-layout">
+      <!-- Toolbar -->
+      <div class="toolbar">
+        <button class="btn btn-start" onclick="actionStart()">▶ Iniciar Riego</button>
+        <button class="btn btn-block" onclick="actionBlock()">⏹ Bloquear WS</button>
+        <button class="btn btn-activate" onclick="actionActivate()">✔ Activar WS</button>
+        <button class="btn btn-warning" onclick="actionRevokeKeys()">🔑 Restaurar Claves</button>
+        <button class="btn btn-refresh" onclick="fetchStatus(); fetchOperators(); fetchHistory();">🔄 Refrescar</button>
+        <span style="margin-left: auto; color: var(--text-muted); font-size: 0.85rem;" id="table-selected-label">
+          Estación seleccionada: <strong>WS-01</strong>
+        </span>
+      </div>
+
+      <!-- Data Table (Todas las columnas de Release 2 con estilo Release 1) -->
+      <div class="table-container">
         <table>
           <thead>
             <tr>
-              <th>Estación WS</th>
+              <th>ID</th>
               <th>Ubicación</th>
+              <th>Registro (WM_Registry)</th>
+              <th>Activación / Estado</th>
+              <th>Token / Clave Simétrica</th>
+              <th>Caudal</th>
+              <th>Vol. Acumulado</th>
               <th>Operario FO</th>
-              <th>Caudal Actual</th>
-              <th>Volumen</th>
-              <th>Inicio / Estado</th>
+              <th>Acciones Central</th>
             </tr>
           </thead>
-          <tbody id="activeWateringsBody">
-            <tr><td colspan="6" style="text-align: center; color: var(--text-muted);">No hay riegos en curso en este momento</td></tr>
+          <tbody id="stationsTableBody">
+            <tr><td colspan="9" style="text-align: center; color: var(--text-muted);">Cargando estaciones...</td></tr>
           </tbody>
         </table>
       </div>
 
-      <div class="card" style="margin-bottom: 0;">
-        <div class="section-title">
-          <span>👷 Operarios de Campo (Field Operators - WM_FO)</span>
-          <span style="font-size: 0.82rem; color: var(--text-muted);">Autorizados en Central</span>
+      <!-- Riegos en Curso -->
+      <div class="panel-card">
+        <div class="panel-title">
+          <span>🚿 Riegos en Curso</span>
+          <span id="activeWateringsBadge" style="color: var(--color-available); font-weight: 700;">0 activos</span>
         </div>
-        <table>
-          <thead>
-            <tr>
-              <th>ID Operario</th>
-              <th>Nombre</th>
-              <th>Estado Actual</th>
-              <th>Estación Asignada</th>
-            </tr>
-          </thead>
-          <tbody id="operatorsTableBody">
-            <tr><td colspan="4" style="text-align: center; color: var(--text-muted);">Cargando operarios...</td></tr>
-          </tbody>
-        </table>
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th>Estación WS</th>
+                <th>Ubicación</th>
+                <th>Operario FO</th>
+                <th>Caudal Actual</th>
+                <th>Volumen</th>
+                <th>Inicio / Estado</th>
+              </tr>
+            </thead>
+            <tbody id="activeWateringsBody">
+              <tr><td colspan="6" style="text-align: center; color: var(--text-muted);">No hay riegos en curso en este momento</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Errores / Avisos Relevantes y Consola en Vivo -->
+      <div class="two-col-grid">
+        <div class="panel-card">
+          <div class="panel-title">
+            <span>⚠️ Errores y Avisos Relevantes de la Central</span>
+            <span id="alertsCountBadge" style="color: var(--color-leak); font-weight: 700;">0 avisos</span>
+          </div>
+          <div class="console-box" id="errorsBox">
+            <div class="log-line" style="color: var(--text-muted);">Sin errores ni avisos críticos activos.</div>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-title">
+            <span>📡 Mensajes de la Aplicación (Consola del Sistema Central)</span>
+            <span style="font-size: 0.75rem; color: var(--accent);">STDIO STREAM</span>
+          </div>
+          <div class="console-box" id="logBox">
+            <div class="log-line">Esperando eventos de Central...</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =======================================================================
+       TAB 3: OFICINA METEOROLÓGICA (WM_W — OPENWEATHER)
+       ======================================================================= -->
+  <div id="tab-weather" class="view-pane">
+    <div class="mini-stats">
+      <div class="mini-stat-card">
+        <small>Estado Feed WM_W</small>
+        <div id="wmwFeedState" class="mini-val" style="font-size: 1.15rem; color: var(--accent);">Sin contacto</div>
+      </div>
+      <div class="mini-stat-card">
+        <small>Alertas Clima Activas</small>
+        <div id="statWeather" class="mini-val" style="color: #f43f5e;">0</div>
+      </div>
+      <div class="mini-stat-card">
+        <small>Errores OpenWeather</small>
+        <div id="statWeatherErrors" class="mini-val" style="color: #f97316;">0</div>
+      </div>
+      <div class="mini-stat-card">
+        <small>Estaciones Monitorizadas</small>
+        <div id="statTotal" class="mini-val" style="color: var(--accent);">0</div>
       </div>
     </div>
 
-    <!-- Panel Meteorológico (WM_W - Weather Control Office) y Mensajes de WM_W -->
-    <div class="card">
-      <div class="section-title">
+    <div class="panel-card">
+      <div class="panel-title">
         <span>🌤️ Oficina Meteorológica (WM_W — OpenWeather Integration)</span>
-        <span style="font-size: 0.85rem; color: var(--text-muted);">Sondeo cada 4s (Alerta si temp &lt; 0ºC o lluvia)</span>
+        <span style="color: var(--text-muted);">Sondeo cada 4s (Alerta si temp &lt; 0ºC o lluvia) · Pulsa una tarjeta para verla en el mapa</span>
       </div>
-      <div id="weatherGrid" class="weather-grid" style="margin-bottom: 16px;">
+      <div id="weatherGrid" class="weather-grid">
         <div style="color: var(--text-muted);">Consultando datos meteorológicos...</div>
       </div>
-      <div style="border-top: 1px solid var(--card-border); padding-top: 12px;">
-        <div style="font-size: 0.9rem; font-weight: 600; margin-bottom: 8px; color: #93c5fd;">
-          📨 Alertas y Mensajes recibidos de WM_W (vía API_Central)
-        </div>
-        <div id="weatherMessagesBox" class="log-box" style="max-height: 140px;">
-          <div class="log-line" style="color: var(--text-muted);">Sin alertas ni notificaciones meteorológicas recientes.</div>
-        </div>
+    </div>
+
+    <div class="panel-card">
+      <div class="panel-title">
+        <span>📨 Alertas y Mensajes recibidos de WM_W (vía API_Central)</span>
+        <span style="color: var(--accent);">Lluvia, heladas, errores OpenWeather y pérdida/recuperación de WM_W</span>
+      </div>
+      <div id="weatherMessagesBox" class="console-box" style="height: 210px;">
+        <div class="log-line" style="color: var(--text-muted);">Sin alertas ni notificaciones meteorológicas recientes.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =======================================================================
+       TAB 4: AUDITORÍA Y SEGURIDAD (RELEASE 2)
+       ======================================================================= -->
+  <div id="tab-audit" class="view-pane">
+    <div class="mini-stats">
+      <div class="mini-stat-card">
+        <small>Eventos de Auditoría</small>
+        <div id="statAudits" class="mini-val" style="color: var(--accent);">0</div>
+      </div>
+      <div class="mini-stat-card">
+        <small>Errores de Canal (Cifrado)</small>
+        <div id="statChannelErrors" class="mini-val" style="color: var(--color-leak);">0</div>
+      </div>
+      <div class="mini-stat-card">
+        <small>Claves Revocadas</small>
+        <div id="statRevoked" class="mini-val" style="color: var(--color-blocked);">0</div>
+      </div>
+      <div class="mini-stat-card">
+        <small>Estaciones Autenticadas</small>
+        <div id="statAuthOk" class="mini-val" style="color: var(--color-available);">0</div>
       </div>
     </div>
 
-    <!-- Errores / Avisos Relevantes de la Central y Logs Operacionales en Vivo -->
-    <div class="two-col-grid">
-      <div class="card" style="margin-bottom: 0;">
-        <div class="section-title">
-          <span>⚠️ Errores y Avisos Relevantes de la Central</span>
-          <span id="alertsCountBadge" style="font-size: 0.82rem; color: var(--color-red);">0 incidencias</span>
-        </div>
-        <div id="errorsBox" class="log-box" style="max-height: 220px;">
-          <div class="log-line" style="color: var(--text-muted);">Sin errores ni avisos críticos activos.</div>
-        </div>
+    <div class="panel-card">
+      <div class="panel-title">
+        <span>🔐 Incidencias de Comunicación y Seguridad Activas</span>
+        <span style="color: var(--text-muted);">Integridad AES, autenticación, channel_error y revocaciones</span>
       </div>
-
-      <div class="card" style="margin-bottom: 0;">
-        <div class="section-title">
-          <span>📡 Logs Operacionales de la Central en Vivo</span>
-          <span style="font-size: 0.82rem; color: var(--text-muted);">Tiempo real</span>
-        </div>
-        <div id="logBox" class="log-box" style="max-height: 220px;">
-          <div class="log-line">Esperando eventos de Central...</div>
-        </div>
+      <div id="securityIncidentsBox" class="console-box" style="height: 150px;">
+        <div class="log-line" style="color: var(--color-available);">✓ Sin incidencias de seguridad ni errores de canal activos.</div>
       </div>
     </div>
 
-    <!-- Registro de Auditoría de Seguridad e Histórico de Riegos en BD SQLite -->
-    <div class="two-col-grid" style="margin-top: 24px;">
-      <div class="card" style="margin-bottom: 0;">
-        <div class="section-title">
-          <span>🛡️ Registro Estructurado de Auditoría (Audit Log)</span>
-          <span style="font-size: 0.82rem; color: var(--text-muted);">Autenticación, tokens, clima y estado</span>
-        </div>
+    <div class="panel-card">
+      <div class="panel-title">
+        <span>🛡️ Registro Estructurado de Auditoría (Audit Log)</span>
+        <span style="color: var(--text-muted);">Autenticación, tokens, integridad, clima y estado</span>
+      </div>
+      <div class="table-container">
         <table>
           <thead>
             <tr>
@@ -482,512 +1080,1211 @@
           </tbody>
         </table>
       </div>
+    </div>
+  </div>
 
-      <div class="card" style="margin-bottom: 0;">
-        <div class="section-title">
-          <span>📜 Histórico de Transacciones de Riego en BD</span>
-          <span style="font-size: 0.82rem; color: var(--text-muted);">SQLite watering_history</span>
-        </div>
+  <!-- =======================================================================
+       TAB 5: OPERARIOS DE CAMPO (WM_FO) + SIMULADOR (RELEASE 1 + RELEASE 2)
+       ======================================================================= -->
+  <div id="tab-ops" class="view-pane">
+    <div class="panel-card">
+      <div class="panel-title">
+        <span>👷 Operarios de Campo Autorizados (Field Operators — WM_FO)</span>
+        <span id="statOperatorsLabel" style="color: var(--accent);">0 registrados en Central</span>
+      </div>
+      <div class="table-container">
         <table>
           <thead>
             <tr>
-              <th>ID</th>
-              <th>WS</th>
+              <th>ID Operario</th>
+              <th>Nombre</th>
+              <th>Estado Actual</th>
+              <th>Estación Asignada</th>
+              <th>Riegos Realizados</th>
+            </tr>
+          </thead>
+          <tbody id="operatorsTableBody">
+            <tr><td colspan="5" style="text-align: center; color: var(--text-muted);">Cargando operarios...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel-card">
+      <div class="panel-title">
+        <span>🧑‍🌾 Simulador de Operario de Campo (WM_FO)</span>
+        <span style="color: var(--accent);">Solicitud rápida desde el Front (requiere token admin)</span>
+      </div>
+
+      <div class="sim-form">
+        <div class="form-group">
+          <label for="sim-op">Operario (ID dado de alta en BD):</label>
+          <select id="sim-op" class="form-control">
+            <option value="FO-01">FO-01 (Operario 1 - Juan Pérez)</option>
+            <option value="FO-02">FO-02 (Operario 2 - María Gómez)</option>
+            <option value="FO-03">FO-03 (Operario 3 - Carlos Ruiz)</option>
+            <option value="FO-04">FO-04 (Operario 4 - Laura Sanz)</option>
+            <option value="FO-05">FO-05 (Operario 5 - Pedro Marín)</option>
+            <option value="FO-99">FO-99 (Operario NO registrado - Prueba denegación)</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label for="sim-ws">Estación de Riego Destino:</label>
+          <select id="sim-ws" class="form-control"></select>
+        </div>
+
+        <div class="form-group">
+          <label for="sim-dur">Duración (segundos):</label>
+          <input type="number" id="sim-dur" class="form-control" value="10" min="2" max="120">
+        </div>
+
+        <button class="btn btn-start" style="height: 41px;" onclick="simRequestWatering()">
+          💧 Solicitar Riego
+        </button>
+      </div>
+
+      <div style="background: #090d16; border: 1px solid var(--border-color); border-radius: 8px; padding: 14px;">
+        <h4 style="margin-top:0; margin-bottom:8px; color: var(--text-muted); font-size: 0.85rem;">Progreso del Servicio del Operario:</h4>
+        <div id="sim-progress-box" style="font-family: monospace; font-size: 0.86rem; min-height: 95px; line-height: 1.6;">
+          (Selecciona los parámetros y pulsa 'Solicitar Riego')
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =======================================================================
+       TAB 6: HISTORIAL DE RIEGOS EN BASE DE DATOS SQLITE
+       ======================================================================= -->
+  <div id="tab-hist" class="view-pane">
+    <div class="panel-card">
+      <div class="panel-title">
+        <span>📜 Historial de Riegos en Base de Datos SQLite (Tabla 'watering_history')</span>
+        <button class="btn btn-refresh btn-sm" onclick="fetchHistory()">🔄 Actualizar</button>
+      </div>
+
+      <div class="table-container">
+        <table>
+          <thead>
+            <tr>
+              <th># ID</th>
+              <th>Estación</th>
               <th>Operario</th>
-              <th>Volumen</th>
-              <th>Duración</th>
-              <th>Motivo</th>
+              <th>Inicio</th>
+              <th>Fin</th>
+              <th>Consumo Total (L)</th>
+              <th>Duración (s)</th>
+              <th>Motivo de Conclusión</th>
             </tr>
           </thead>
           <tbody id="historyTableBody">
-            <tr><td colspan="6" style="text-align: center; color: var(--text-muted);">Cargando historial...</td></tr>
+            <tr><td colspan="8" style="text-align: center; color: var(--text-muted);">Cargando historial...</td></tr>
           </tbody>
         </table>
       </div>
     </div>
   </div>
 
-  <script>
-    const API_BASE = window.API_CENTRAL_URL || "";
-    if (window.CENTRAL_BACKEND_TARGET) {
-      const badgeEl = document.getElementById('backendTargetBadge');
-      if (badgeEl) badgeEl.innerText = `API_Central: ${window.CENTRAL_BACKEND_TARGET}`;
+</main>
+
+<!-- FOOTER STATUS BAR -->
+<footer>
+  <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+    <span id="connStatus" class="conn-pill">Conectando...</span>
+    <span id="backendTargetBadge">API_Central</span>
+  </div>
+  <div style="display: flex; align-items: center; gap: 14px;">
+    <span id="footer-time">Sincronización activa</span>
+    <span id="clock" style="font-family: monospace; color: var(--accent); font-weight: 700;">--:--:--</span>
+  </div>
+</footer>
+
+<script>
+const API_BASE = window.API_CENTRAL_URL || "";
+if (window.CENTRAL_BACKEND_TARGET) {
+  const badgeEl = document.getElementById('backendTargetBadge');
+  if (badgeEl) badgeEl.innerText = `API_Central: ${window.CENTRAL_BACKEND_TARGET}`;
+}
+
+// Estado global en cliente
+let currentSelectedWs = "WS-01";
+let allStations = [];
+let allLogs = [];
+let allAudits = [];
+let currentWeatherAlerts = {};
+let currentWeatherStatus = {};
+let currentWeatherErrors = {};
+let currentWeatherFeed = {};
+const lastKnownWeather = {};
+let cachedOperators = [];
+let apiDisconnected = false;
+
+// Coordenadas exactas de la Práctica 1 para el mapa urbano (Figura 2) — NO inventadas
+const STATION_COORDINATES = {
+  "WS-01": { x: 200, y: 150 },
+  "WS-02": { x: 260, y: 220 },
+  "WS-03": { x: 620, y: 160 },
+  "WS-04": { x: 240, y: 410 },
+  "WS-05": { x: 310, y: 470 },
+  "WS-06": { x: 700, y: 220 },
+  "WS-07": { x: 290, y: 380 },
+  "WS-08": { x: 190, y: 460 },
+  "WS-09": { x: 660, y: 250 },
+  "WS-10": { x: 640, y: 410 },
+  "WS-11": { x: 720, y: 170 },
+  "WS-12": { x: 660, y: 460 },
+  "WS-13": { x: 230, y: 470 },
+  "WS-14": { x: 720, y: 430 },
+  "WS-15": { x: 670, y: 430 },
+  "WS-16": { x: 740, y: 460 }
+};
+
+function escapeHtml(rawVal) {
+  return String(rawVal == null ? "" : rawVal)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function updateClock() {
+  const now = new Date();
+  const el = document.getElementById('clock');
+  if (el) el.innerText = now.toLocaleTimeString();
+}
+setInterval(updateClock, 1000);
+updateClock();
+
+// Cambio de pestañas (patrón Práctica 1)
+function switchTab(tabId) {
+  document.querySelectorAll('.view-pane').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+
+  const target = document.getElementById(tabId);
+  if (target) target.classList.add('active');
+
+  const btn = Array.from(document.querySelectorAll('.tab-btn')).find(b => (b.getAttribute('onclick') || '').includes(tabId));
+  if (btn) btn.classList.add('active');
+
+  if (tabId === 'tab-hist') fetchHistory();
+  if (tabId === 'tab-ops') fetchOperators();
+}
+
+function focusStationOnMap(wsId) {
+  selectStation(wsId);
+  switchTab('tab-map');
+}
+
+// Selección de estación activa
+function selectStation(wsId) {
+  currentSelectedWs = wsId;
+  const lbl = document.getElementById('table-selected-label');
+  if (lbl) lbl.innerHTML = `Estación seleccionada: <strong>${escapeHtml(wsId)}</strong>`;
+  renderDetails();
+  renderMap();
+  renderStationsTable();
+}
+
+function getBadgeClass(status) {
+  return 'badge-' + String(status || 'DESCONECTADA').replace(/ /g, '_');
+}
+
+function weatherIconFor(wObj) {
+  if (!wObj) return '⚠️';
+  const cond = String(wObj.condition || '').toLowerCase();
+  const reason = String(wObj.reason || '').toLowerCase();
+  if ((typeof wObj.temp === 'number' && wObj.temp < 0) || cond.includes('snow') || reason.includes('helada') || reason.includes('bajo cero')) {
+    return '❄️';
+  }
+  return '🌧️';
+}
+
+function formatWeatherErrorText(we) {
+  return escapeHtml(
+    we.message ||
+    `Imposible acceder al clima. Conexión con OpenWeather no disponible (${we.city}: ${we.detail || we.error}).`
+  );
+}
+
+// Acciones de control protegidas por Central (WM_ADMIN_TOKEN): el token lo introduce el usuario
+// y solo se guarda en sessionStorage de esta pestaña (nunca en el código, URLs ni repositorio).
+function adminToken() {
+  try { return sessionStorage.getItem("wmAdminToken") || ""; } catch (e) { return ""; }
+}
+
+async function postAdminAction(url, payload) {
+  const send = (token) => fetch(url, {
+    method: "POST",
+    headers: Object.assign({ "Content-Type": "application/json" }, token ? { "X-Admin-Token": token } : {}),
+    body: JSON.stringify(payload)
+  });
+  let resp = await send(adminToken());
+  if (resp.status === 403) {
+    const token = prompt("Acción protegida: introduzca el token de administración de Central");
+    if (!token) return resp;
+    try { sessionStorage.setItem("wmAdminToken", token); } catch (e) {}
+    resp = await send(token);
+    if (resp.status === 403) {
+      try { sessionStorage.removeItem("wmAdminToken"); } catch (e) {}
+    }
+  }
+  if (!resp.ok) {
+    let msg = `HTTP ${resp.status}`;
+    try { msg = (await resp.clone().json()).msg || msg; } catch (e) {}
+    alert("Acción no realizada: " + msg);
+  }
+  return resp;
+}
+
+async function sendAction(action, wsId, customDur = null, op = "CENTRAL") {
+  const targetWs = wsId || currentSelectedWs;
+  if (action === "revoke_keys") {
+    if (!confirm(`¿Revocar las claves simétricas de seguridad de la estación ${targetWs}? La estación quedará FUERA DE SERVICIO y obligada a re-autenticarse.`)) {
+      return;
+    }
+  }
+  const payload = { action: action, ws: targetWs };
+  if (action === "start") {
+    let dur = customDur;
+    if (dur === null) {
+      const durInput = prompt(`Duración del riego en segundos para ${targetWs}:`, document.getElementById('detail-duration')?.value || "10");
+      if (durInput === null) return;
+      const parsed = parseInt(durInput, 10);
+      dur = (!isNaN(parsed) && parsed > 0) ? parsed : 10;
+    }
+    payload.duration = dur;
+    payload.op = op;
+  }
+  try {
+    const resp = await postAdminAction(`${API_BASE}/api/action`, payload);
+    if (resp.ok) {
+      fetchStatus();
+      fetchHistory();
+    }
+  } catch (err) {
+    alert("Error al enviar acción: " + err);
+  }
+}
+
+function actionStart(wsId = null) {
+  const targetWs = wsId || currentSelectedWs;
+  const durVal = parseInt(document.getElementById('detail-duration')?.value || '10', 10);
+  const dur = (!isNaN(durVal) && durVal > 0) ? durVal : 10;
+  sendAction('start', targetWs, dur, 'CENTRAL');
+}
+
+function actionBlock(wsId = null) {
+  sendAction('block', wsId || currentSelectedWs);
+}
+
+function actionActivate(wsId = null) {
+  sendAction('activate', wsId || currentSelectedWs);
+}
+
+function actionRevokeKeys(wsId = null) {
+  sendAction('revoke_keys', wsId || currentSelectedWs);
+}
+
+// =========================================================================
+// RENDERIZADO: BANNERS GLOBALES DE INCIDENCIAS (visibles en cualquier tab)
+// =========================================================================
+function renderGlobalBanners() {
+  const container = document.getElementById('global-banners');
+  if (!container) return;
+  const banners = [];
+
+  if (apiDisconnected) {
+    banners.push(`<div class="banner-item banner-err"><span>🚨 <strong>API_Central NO DISPONIBLE:</strong> imposible obtener datos de Central. Reintentando conexión...</span></div>`);
+  }
+
+  const feedLost = currentWeatherFeed.status === "SIN_DATOS";
+  if (feedLost) {
+    const lostMsg = `WM_W no disponible: sin información meteorológica desde las ${escapeHtml(currentWeatherFeed.last_update || '?')}. Se muestra el último clima válido; los riegos continúan.`;
+    banners.push(`<div class="banner-item banner-warn"><span>📡 <strong>[WM_W SIN DATOS]</strong> ${lostMsg}</span><button class="btn btn-refresh btn-sm" onclick="switchTab('tab-weather')">Ver Clima</button></div>`);
+  }
+
+  Object.values(currentWeatherErrors).forEach(we => {
+    banners.push(`<div class="banner-item banner-err"><span>🌧️ <strong>[OPENWEATHER — ${escapeHtml(we.city)}]</strong> ${formatWeatherErrorText(we)}</span><button class="btn btn-refresh btn-sm" onclick="switchTab('tab-weather')">Detalles</button></div>`);
+  });
+
+  const channelErrStations = allStations.filter(s => Boolean(s.channel_error));
+  channelErrStations.forEach(s => {
+    banners.push(
+      `<div class="banner-item banner-err">` +
+      `<span>🔐 <strong>[${escapeHtml(s.id)}]</strong> Imposible conectar con ${escapeHtml(s.id)}. Mensajes no comprensibles (desde las ${escapeHtml(s.channel_error.since)}, ${Number(s.channel_error.count)} tramas rechazadas). WS no disponible para nuevos riegos.</span>` +
+      `<button class="btn btn-refresh btn-sm" onclick="focusStationOnMap('${escapeHtml(s.id)}')">Inspeccionar</button>` +
+      `</div>`
+    );
+  });
+
+  const alertEntries = Object.entries(currentWeatherAlerts);
+  if (alertEntries.length > 0) {
+    const summary = alertEntries.map(([wsId, w]) =>
+      `${weatherIconFor(w)} ${escapeHtml(wsId)} (${escapeHtml(w.city)}: ${Number(w.temp).toFixed(1)}ºC — ${escapeHtml(w.reason)})`
+    ).join(' · ');
+    banners.push(
+      `<div class="banner-item banner-info">` +
+      `<span>⚠️ <strong>Alertas Meteorológicas Activas (${alertEntries.length}):</strong> ${summary}</span>` +
+      `<button class="btn btn-refresh btn-sm" onclick="switchTab('tab-weather')">Ver Clima</button>` +
+      `</div>`
+    );
+  }
+
+  if (banners.length === 0) {
+    container.innerHTML = '';
+    container.classList.remove('has-items');
+  } else {
+    container.innerHTML = banners.join('');
+    container.classList.add('has-items');
+  }
+}
+
+// =========================================================================
+// RENDERIZADO: MAPA URBANO SVG (Exacto Práctica 1 + indicadores R2)
+// =========================================================================
+function renderMap() {
+  const g = document.getElementById('svg-stations-group');
+  if (!g) return;
+
+  let html = '';
+  allStations.forEach((s, idx) => {
+    // Misma tabla STATION_COORDINATES y fórmula de reserva de la Práctica 1
+    const coords = STATION_COORDINATES[s.id] || { x: 450 + (idx * 30) % 300, y: 300 + (idx * 25) % 200 };
+    const isSelected = s.id === currentSelectedWs;
+    const isWatering = s.status === "REGANDO";
+    const isLeak = s.status === "FUGA";
+    const isBlocked = s.status === "FUERA DE SERVICIO";
+    const isAvailable = s.status === "DISPONIBLE";
+    const hasChannelErr = Boolean(s.channel_error);
+    const hasWeatherAlert = Boolean(s.weather_alert);
+    const isRevoked = Boolean(s.keys_revoked);
+
+    let color = "#64748b"; // Desconectada
+    if (isAvailable) color = "#22c55e";
+    else if (isWatering) color = "#22c55e";
+    else if (isLeak) color = "#ef4444";
+    else if (isBlocked) color = "#f97316";
+
+    // Ondas concéntricas parpadeantes (ripple) cuando está regando
+    let ripples = '';
+    if (isWatering) {
+      ripples = `
+        <circle cx="${coords.x}" cy="${coords.y}" r="12" fill="none" stroke="${color}" class="marker-glow" />
+        <circle cx="${coords.x}" cy="${coords.y}" r="22" fill="none" stroke="${color}" opacity="0.4" stroke-width="1.5" />
+      `;
     }
 
-    // Memoria en cliente del último estado meteorológico conocido por estación
-    const lastKnownWeather = {};
-    let cachedOperators = [];
+    // Anillo discreto adicional si hay error de canal cifrado
+    const channelRing = hasChannelErr ? `
+      <circle cx="${coords.x}" cy="${coords.y}" r="13" fill="none" stroke="#ef4444" stroke-width="2" stroke-dasharray="2 2" />
+    ` : '';
 
-    function escapeHtml(str) {
-      return String(str == null ? "" : str)
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
-    }
+    // Halo de selección (Práctica 1)
+    const selectHalo = isSelected ? `
+      <circle cx="${coords.x}" cy="${coords.y}" r="16" fill="none" stroke="#f8fafc" stroke-width="2" stroke-dasharray="3 3" />
+    ` : '';
 
-    function updateClock() {
-      const now = new Date();
-      document.getElementById('clock').innerText = now.toLocaleTimeString();
-    }
-    setInterval(updateClock, 1000);
-    updateClock();
+    // Iconos de estado en la etiqueta
+    let icons = '';
+    if (isWatering) icons += ' 💧';
+    if (hasWeatherAlert) icons += ' ' + weatherIconFor(s.weather_alert);
+    if (hasChannelErr) icons += ' 🔐';
+    else if (isRevoked) icons += ' 🚫';
 
-    function getStatusClass(status) {
-      const norm = (status || "").toUpperCase();
-      if (norm === "DISPONIBLE") return "st-disponible";
-      if (norm === "REGANDO") return "st-regando";
-      if (norm === "FUGA") return "st-fuga";
-      if (norm === "FUERA DE SERVICIO") return "st-fuera-de-servicio";
-      return "st-desconectada";
-    }
+    html += `
+      <g class="station-node" onclick="selectStation('${escapeHtml(s.id)}')">
+        ${ripples}
+        ${channelRing}
+        ${selectHalo}
+        <circle cx="${coords.x}" cy="${coords.y}" r="8" fill="${color}" stroke="#0b1120" stroke-width="2" />
+        <text x="${coords.x + 12}" y="${coords.y + 4}" fill="${color}" font-size="11" font-weight="700" font-family="monospace">
+          ${escapeHtml(s.id)}${icons}
+        </text>
+      </g>
+    `;
+  });
 
-    // Acciones de control protegidas por Central (WM_ADMIN_TOKEN): el token lo introduce el usuario
-    // y solo se guarda en sessionStorage de esta pestaña (nunca en el código, URLs ni repositorio).
-    function adminToken() {
-      try { return sessionStorage.getItem("wmAdminToken") || ""; } catch (e) { return ""; }
+  g.innerHTML = html;
+
+  // Pill de estado de WM_W en el lienzo del mapa
+  const wmwPill = document.getElementById('map-wmw-pill');
+  if (wmwPill) {
+    const errCount = Object.keys(currentWeatherErrors).length;
+    const alertCount = Object.keys(currentWeatherAlerts).length;
+    if (currentWeatherFeed.status === "SIN_DATOS") {
+      wmwPill.innerText = `📡 WM_W: SIN DATOS (${currentWeatherFeed.last_update || '?'})`;
+      wmwPill.style.borderColor = '#f59e0b';
+      wmwPill.style.color = '#fde68a';
+    } else if (errCount > 0) {
+      wmwPill.innerText = `⚠️ OpenWeather: ${errCount} error${errCount === 1 ? '' : 'es'}`;
+      wmwPill.style.borderColor = '#ef4444';
+      wmwPill.style.color = '#fecaca';
+    } else if (alertCount > 0) {
+      wmwPill.innerText = `❄️ WM_W: ${alertCount} alerta${alertCount === 1 ? '' : 's'} activa${alertCount === 1 ? '' : 's'}`;
+      wmwPill.style.borderColor = '#ef4444';
+      wmwPill.style.color = '#fecaca';
+    } else if (currentWeatherFeed.status === "OK") {
+      wmwPill.innerText = `🌤️ WM_W: Activo (${currentWeatherFeed.last_update || 'OK'})`;
+      wmwPill.style.borderColor = 'var(--border-color)';
+      wmwPill.style.color = '#86efac';
+    } else {
+      wmwPill.innerText = `🌤️ WM_W: En espera`;
+      wmwPill.style.borderColor = 'var(--border-color)';
+      wmwPill.style.color = 'var(--text-muted)';
     }
-    async function postAdminAction(url, payload) {
-      const send = (token) => fetch(url, {
-        method: "POST",
-        headers: Object.assign({ "Content-Type": "application/json" }, token ? { "X-Admin-Token": token } : {}),
-        body: JSON.stringify(payload)
+  }
+}
+
+// =========================================================================
+// RENDERIZADO: TARJETA DE DETALLE DE ESTACIÓN (Práctica 1 + R2)
+// =========================================================================
+function renderDetails() {
+  const s = allStations.find(item => item.id === currentSelectedWs) || allStations[0] || {
+    id: currentSelectedWs,
+    location: "Sin datos",
+    status: "DESCONECTADA",
+    flow: 0,
+    vol: 0,
+    operator: null,
+    pending_start: false,
+    engine_ok: false,
+    engine_reason: null,
+    has_key: false,
+    keys_revoked: false,
+    registry_registered: null,
+    weather_alert: null,
+    weather_info: null,
+    channel_error: null
+  };
+  if (allStations.length > 0 && !allStations.some(item => item.id === currentSelectedWs)) {
+    currentSelectedWs = s.id;
+  }
+
+  document.getElementById('detail-id').innerText = s.id;
+  document.getElementById('detail-loc').innerText = s.location || "Sin datos";
+  document.getElementById('detail-flow').innerText = Number(s.flow || 0).toFixed(1);
+  document.getElementById('detail-vol').innerText = Number(s.vol || 0).toFixed(1);
+  document.getElementById('detail-op').innerText = s.operator
+    ? (s.pending_start && s.status !== "REGANDO" ? `${s.operator} (⏳ iniciando...)` : s.operator)
+    : '—';
+
+  const badge = document.getElementById('detail-badge');
+  badge.className = 'status-badge ' + getBadgeClass(s.status);
+  badge.innerText = s.status;
+
+  // Alertas específicas de la estación seleccionada
+  const alertBox = document.getElementById('detail-alerts');
+  const alertRows = [];
+  if (s.channel_error) {
+    alertRows.push(`<div class="alert-pill" style="margin-top:0;">🔐 Canal cifrado: mensajes no comprensibles desde las ${escapeHtml(s.channel_error.since)} (${Number(s.channel_error.count)} tramas)</div>`);
+  }
+  if (s.weather_alert) {
+    alertRows.push(`<div class="alert-pill" style="margin-top:0;">${weatherIconFor(s.weather_alert)} Alerta Clima (${escapeHtml(s.weather_alert.city)}): ${escapeHtml(s.weather_alert.reason)}</div>`);
+  }
+  if (s.keys_revoked) {
+    alertRows.push(`<div class="warn-pill" style="margin-top:0;">🚫 Claves revocadas: pendiente de re-autenticación (opción k del Monitor)</div>`);
+  }
+  if (s.status === "FUGA" && s.engine_reason) {
+    alertRows.push(`<div class="alert-pill" style="margin-top:0;">⚠️ Avería / Fuga: ${escapeHtml(s.engine_reason)}</div>`);
+  }
+  if (alertRows.length > 0) {
+    alertBox.innerHTML = alertRows.join('');
+    alertBox.classList.add('visible');
+  } else {
+    alertBox.innerHTML = '';
+    alertBox.classList.remove('visible');
+  }
+
+  // Sensores físicos (Práctica 1)
+  const isWatering = s.status === "REGANDO";
+  const isLeak = s.status === "FUGA";
+  const isOffline = s.status === "DESCONECTADA";
+
+  document.getElementById('sensor-flow').innerText = isWatering
+    ? "Midiendo flujo"
+    : (isOffline ? "Sin señal" : (s.engine_ok ? "Operativo (OK)" : "En espera"));
+  const leakEl = document.getElementById('sensor-leak');
+  leakEl.innerText = isLeak ? `¡FUGA! ${s.engine_reason ? '(' + s.engine_reason + ')' : ''}` : "Sin incidencias (OK)";
+  leakEl.style.color = isLeak ? "#ef4444" : "var(--text-primary)";
+  const valveEl = document.getElementById('sensor-valve');
+  valveEl.innerText = isWatering ? "ABIERTA" : "Cerrada";
+  valveEl.style.color = isWatering ? "var(--color-watering)" : "var(--text-primary)";
+
+  // Registro en WM_Registry (Release 2)
+  const regEl = document.getElementById('detail-registry');
+  if (s.registry_registered === true) {
+    regEl.innerHTML = `<span class="key-badge reg-ok">✓ Registrada</span>`;
+  } else if (s.registry_registered === false) {
+    regEl.innerHTML = `<span class="key-badge reg-pending">✗ No registrada</span>`;
+  } else {
+    regEl.innerHTML = `<span class="key-badge reg-pending">? Registry N/D</span>`;
+  }
+
+  // Clave simétrica / Canal cifrado (Release 2)
+  const secEl = document.getElementById('detail-security');
+  if (s.channel_error) {
+    secEl.innerHTML = `<span class="key-badge key-revoked">🔐 Error Integridad</span>`;
+  } else if (s.keys_revoked) {
+    secEl.innerHTML = `<span class="key-badge key-revoked">🚫 Revocada</span>`;
+  } else if (s.has_key) {
+    secEl.innerHTML = `<span class="key-badge key-active">🔑 AES Activa</span>`;
+  } else {
+    secEl.innerHTML = `<span class="key-badge reg-pending">⚪ Sin Token</span>`;
+  }
+
+  // Clima de la estación (Release 2)
+  const wEl = document.getElementById('detail-weather');
+  const wInfo = s.weather_alert || s.weather_info || currentWeatherAlerts[s.id] || lastKnownWeather[s.id];
+  if (wInfo && typeof wInfo.temp === 'number' && !isNaN(wInfo.temp)) {
+    const color = s.weather_alert ? '#fca5a5' : '#86efac';
+    wEl.innerHTML = `<span style="color:${color};">${escapeHtml(wInfo.city || s.location)}: ${wInfo.temp.toFixed(1)}ºC (${escapeHtml(wInfo.condition || 'OK')})</span>`;
+  } else {
+    wEl.innerText = "Sin datos recientes";
+  }
+}
+
+// =========================================================================
+// RENDERIZADO: TABLA DE ESTACIONES (Cuadro de Mandos)
+// =========================================================================
+function renderStationsTable() {
+  const tbody = document.getElementById('stationsTableBody');
+  if (!tbody) return;
+
+  if (allStations.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--text-muted);">No hay estaciones registradas</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = allStations.map(s => {
+    const isSelected = s.id === currentSelectedWs;
+    const hasKey = Boolean(s.has_key);
+    const isRevoked = Boolean(s.keys_revoked);
+
+    // 1. Registro en WM_Registry
+    const authText = hasKey ? " · Autenticada" : "";
+    const regBadge = s.registry_registered === true
+      ? `<span class="key-badge reg-ok">✓ Registrada en WM_Registry${authText}</span>`
+      : (s.registry_registered === false
+          ? `<span class="key-badge reg-pending">✗ No registrada en WM_Registry</span>`
+          : `<span class="key-badge reg-pending">? WM_Registry no disponible${authText}</span>`);
+
+    // 2. Estado de Activación y salud del Engine
+    const engineDetail = (s.status === "FUGA" && s.engine_reason)
+      ? `<div style="font-size: 0.74rem; color: #fca5a5; margin-top: 4px;">⚠️ ${escapeHtml(s.engine_reason)}</div>`
+      : (s.status === "FUERA DE SERVICIO"
+          ? `<div style="font-size: 0.74rem; color: #fdba74; margin-top: 4px;">🔒 Desactivada / Bloqueada</div>`
+          : (s.engine_ok
+              ? `<div style="font-size: 0.74rem; color: #86efac; margin-top: 4px;">✓ Activa (Monitor + Engine OK)</div>`
+              : ''));
+
+    // 3. Token / Clave Simétrica + error de canal
+    const keyBadge = isRevoked
+      ? `<span class="key-badge key-revoked">🚫 Clave Revocada (re-auth pendiente)</span>`
+      : (hasKey
+          ? `<span class="key-badge key-active">🔑 Clave Activa (AES)</span>`
+          : `<span class="key-badge key-revoked">⚪ Sin Token / Pendiente Auth</span>`);
+
+    const alertBadge = s.weather_alert
+      ? `<div><span class="alert-pill">${weatherIconFor(s.weather_alert)} Alerta Clima: ${escapeHtml(s.weather_alert.reason)}</span></div>`
+      : '';
+
+    const channelBadge = s.channel_error
+      ? `<div><span class="alert-pill">🔐 Mensajes no comprensibles desde las ${escapeHtml(s.channel_error.since)}</span></div>`
+      : '';
+
+    const flowText = s.status === "REGANDO" ? `${Number(s.flow || 0).toFixed(1)} L/min` : "—";
+
+    return `
+      <tr style="cursor:pointer; ${isSelected ? 'background: rgba(56, 189, 248, 0.09);' : ''}" onclick="selectStation('${escapeHtml(s.id)}')">
+        <td class="font-mono"><strong>${escapeHtml(s.id)}</strong></td>
+        <td>${escapeHtml(s.location)} ${alertBadge}</td>
+        <td>${regBadge}</td>
+        <td>
+          <span class="status-badge ${getBadgeClass(s.status)}">${escapeHtml(s.status)}</span>
+          ${engineDetail}
+        </td>
+        <td>${keyBadge} ${channelBadge}</td>
+        <td class="font-mono">${flowText}</td>
+        <td class="font-mono">${Number(s.vol || 0).toFixed(1)} L</td>
+        <td>${escapeHtml(s.operator || '—')}</td>
+        <td style="white-space: nowrap;">
+          ${s.status === 'DISPONIBLE'
+            ? `<button class="btn btn-start btn-sm" onclick="event.stopPropagation(); sendAction('start', '${escapeHtml(s.id)}')" title="Iniciar riego en ${escapeHtml(s.id)}">▶ Regar</button> `
+            : ''}
+          <button class="btn btn-warning btn-sm" onclick="event.stopPropagation(); sendAction('revoke_keys', '${escapeHtml(s.id)}')" title="Revocar claves simétricas ante supuesta vulnerabilidad">🔑 Claves</button>
+          ${s.status === 'FUERA DE SERVICIO'
+            ? `<button class="btn btn-activate btn-sm" onclick="event.stopPropagation(); sendAction('activate', '${escapeHtml(s.id)}')">✔ Activar</button>`
+            : `<button class="btn btn-block btn-sm" onclick="event.stopPropagation(); sendAction('block', '${escapeHtml(s.id)}')">⏹ Bloquear</button>`}
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+// =========================================================================
+// RENDERIZADO: RIEGOS EN CURSO Y OPERARIOS (FO)
+// =========================================================================
+function renderOperatorsAndWaterings(stations) {
+  // 1. Riegos en curso
+  const activeStations = stations.filter(s => s.status === "REGANDO" || s.pending_start);
+  const wateringBadge = document.getElementById('activeWateringsBadge');
+  if (wateringBadge) {
+    wateringBadge.innerText = `${activeStations.length} activo${activeStations.length === 1 ? '' : 's'}`;
+  }
+
+  const wateringBody = document.getElementById('activeWateringsBody');
+  if (wateringBody) {
+    if (activeStations.length === 0) {
+      wateringBody.innerHTML = `<tr><td colspan="6" style="text-align: center; color: var(--text-muted);">No hay riegos en curso en este momento</td></tr>`;
+    } else {
+      wateringBody.innerHTML = activeStations.map(s => {
+        const startTime = s.start_time ? (s.start_time.split('T')[1] || s.start_time).slice(0, 8) : 'Iniciando...';
+        const stLabel = s.status === "REGANDO"
+          ? `<span class="status-badge badge-REGANDO">REGANDO (${escapeHtml(startTime)})</span>`
+          : `<span class="key-badge reg-ok">⏳ Pendiente confirmación Engine</span>`;
+        return `
+          <tr style="cursor:pointer;" onclick="focusStationOnMap('${escapeHtml(s.id)}')">
+            <td class="font-mono"><strong>${escapeHtml(s.id)}</strong></td>
+            <td>${escapeHtml(s.location)}</td>
+            <td><strong>${escapeHtml(s.operator || 'CENTRAL')}</strong></td>
+            <td class="font-mono">${Number(s.flow || 0).toFixed(1)} L/min</td>
+            <td class="font-mono">${Number(s.vol || 0).toFixed(1)} L</td>
+            <td>${stLabel}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+  }
+
+  // 2. Operarios FO
+  const activeByOp = {};
+  stations.forEach(s => {
+    if (s.operator && (s.status === "REGANDO" || s.pending_start)) {
+      if (!activeByOp[s.operator]) activeByOp[s.operator] = [];
+      activeByOp[s.operator].push(s);
+    }
+  });
+
+  const allOps = [...cachedOperators];
+  Object.keys(activeByOp).forEach(opId => {
+    if (!allOps.some(o => o.id === opId)) {
+      allOps.push({ id: opId, name: opId === "CENTRAL" ? "Operador Consola Central" : `Operario ${opId}`, waterings: 0 });
+    }
+  });
+
+  const totalOps = cachedOperators.length || allOps.length;
+  const opsPill = document.getElementById('map-ops-pill');
+  if (opsPill) opsPill.innerText = `👷 Operarios FO: ${totalOps}`;
+  const opsLabel = document.getElementById('statOperatorsLabel');
+  if (opsLabel) opsLabel.innerText = `${totalOps} autorizado${totalOps === 1 ? '' : 's'} en Central`;
+
+  const opBody = document.getElementById('operatorsTableBody');
+  if (opBody) {
+    if (allOps.length === 0) {
+      opBody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">Sin operarios cargados</td></tr>`;
+    } else {
+      opBody.innerHTML = allOps.map(op => {
+        const assigned = activeByOp[op.id] || [];
+        const isWorking = assigned.length > 0;
+        const statusHtml = isWorking
+          ? `<span class="status-badge badge-REGANDO">🚿 REGANDO</span>`
+          : `<span class="key-badge key-active">✓ Disponible / En espera</span>`;
+        const wsListHtml = isWorking
+          ? assigned.map(s => `<strong>${escapeHtml(s.id)}</strong> (${Number(s.vol || 0).toFixed(1)} L)`).join(', ')
+          : `<span style="color: var(--text-muted);">—</span>`;
+        const totalW = op.waterings !== undefined ? escapeHtml(op.waterings) : '—';
+        return `
+          <tr>
+            <td class="font-mono"><strong>${escapeHtml(op.id)}</strong></td>
+            <td>${escapeHtml(op.name)}</td>
+            <td>${statusHtml}</td>
+            <td>${wsListHtml}</td>
+            <td class="font-mono">${totalW}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+  }
+}
+
+// =========================================================================
+// RENDERIZADO: CLIMA (WM_W), ERRORES DE CENTRAL, AUDITORÍA Y LOGS
+// =========================================================================
+function renderWeatherPanel(stations, weatherAlerts, weatherErrors, weatherFeed, audits, logs) {
+  const feedLost = weatherFeed.status === "SIN_DATOS";
+  const feedLostText = feedLost
+    ? `WM_W no disponible: sin información meteorológica desde las ${escapeHtml(weatherFeed.last_update || '?')}. Se muestra el último clima válido; los riegos continúan.`
+    : '';
+
+  // Mini stats de clima
+  const feedStateEl = document.getElementById('wmwFeedState');
+  if (feedStateEl) {
+    if (feedLost) {
+      feedStateEl.innerText = `SIN DATOS (${weatherFeed.last_update || '?'})`;
+      feedStateEl.style.color = '#f59e0b';
+    } else if (weatherFeed.status === "OK") {
+      feedStateEl.innerText = `OK (${weatherFeed.last_update || 'activo'})`;
+      feedStateEl.style.color = 'var(--color-available)';
+    } else {
+      feedStateEl.innerText = weatherFeed.status || 'SIN CONTACTO';
+      feedStateEl.style.color = 'var(--text-muted)';
+    }
+  }
+  const statWeather = document.getElementById('statWeather');
+  if (statWeather) statWeather.innerText = Object.keys(weatherAlerts).length;
+  const statWeatherErrors = document.getElementById('statWeatherErrors');
+  if (statWeatherErrors) statWeatherErrors.innerText = Object.keys(weatherErrors).length;
+  const statTotal = document.getElementById('statTotal');
+  if (statTotal) statTotal.innerText = stations.length;
+
+  // Tarjetas por estación
+  const weatherGrid = document.getElementById('weatherGrid');
+  if (weatherGrid) {
+    if (stations.length === 0) {
+      weatherGrid.innerHTML = `<div style="color: var(--text-muted);">Sin datos de clima</div>`;
+    } else {
+      weatherGrid.innerHTML = stations.map(s => {
+        const wInfo = weatherAlerts[s.id];
+        const known = wInfo || s.weather_info || lastKnownWeather[s.id];
+        const hasAlert = Boolean(wInfo);
+        const tempStr = (known && typeof known.temp === 'number' && !isNaN(known.temp))
+          ? `${known.temp.toFixed(1)} ºC`
+          : 'Clima OK (≥ 0ºC)';
+        const condStr = known && known.condition ? known.condition : 'Sin precipitaciones';
+        const cityStr = known && known.city ? known.city : s.location;
+
+        return `
+          <div class="weather-card ${hasAlert ? 'has-alert' : ''}" onclick="focusStationOnMap('${escapeHtml(s.id)}')">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <strong style="color: var(--accent);">${escapeHtml(s.id)} — ${escapeHtml(cityStr)}</strong>
+              <span class="status-badge ${getBadgeClass(s.status)}" style="font-size:0.65rem; padding:2px 7px;">${escapeHtml(s.status)}</span>
+            </div>
+            <div style="font-size: 1.45rem; font-weight: 800; margin: 6px 0;">${escapeHtml(tempStr)}</div>
+            <div style="color: var(--text-muted); font-size: 0.84rem;">Condición: ${escapeHtml(condStr)}</div>
+            ${hasAlert
+              ? `<div class="alert-pill">${weatherIconFor(wInfo)} ALERTA WM_W: ${escapeHtml(wInfo.reason)}</div>`
+              : `<div style="color: var(--color-available); font-size: 0.78rem; margin-top: 6px; font-weight: 600;">✓ Clima favorable para riego</div>`}
+          </div>
+        `;
+      }).join('');
+    }
+  }
+
+  // Mensajes y Alertas de WM_W
+  const weatherMsgBox = document.getElementById('weatherMessagesBox');
+  if (weatherMsgBox) {
+    const wmAudits = audits.filter(a => [
+      "WEATHER_ALERT", "WEATHER_NORMAL", "WEATHER_ERROR", "WEATHER_RESTORED",
+      "WEATHER_ERROR_CLEARED", "WEATHER_FEED_LOST", "WEATHER_FEED_RESTORED"
+    ].includes(a.action));
+    const wmLogs = logs.filter(l => {
+      const text = (l.message || l.msg || "").toUpperCase();
+      return text.includes("METEOROLÓGICA") || text.includes("CLIMA") || text.includes("WM_W") || text.includes("OPENWEATHER");
+    });
+
+    if (!feedLost && wmAudits.length === 0 && wmLogs.length === 0 && Object.keys(weatherAlerts).length === 0 && Object.keys(weatherErrors).length === 0) {
+      weatherMsgBox.innerHTML = `<div class="log-line" style="color: var(--text-muted);">Sin alertas ni notificaciones de WM_W registradas hasta el momento.</div>`;
+    } else {
+      const items = [];
+      if (feedLost) {
+        items.push(`<div class="log-line log-warn">📡 <strong>[WM_W SIN DATOS]</strong> ${feedLostText}</div>`);
+      }
+      Object.values(weatherErrors).forEach(we => {
+        items.push(`<div class="log-line log-err">⚠️ <strong>[OPENWEATHER - ${escapeHtml(we.city)}]</strong> ${formatWeatherErrorText(we)}</div>`);
       });
-      let resp = await send(adminToken());
-      if (resp.status === 403) {
-        const token = prompt("Acción protegida: introduzca el token de administración de Central");
-        if (!token) return resp;
-        try { sessionStorage.setItem("wmAdminToken", token); } catch (e) {}
-        resp = await send(token);
-        if (resp.status === 403) {
-          try { sessionStorage.removeItem("wmAdminToken"); } catch (e) {}
-        }
-      }
-      if (!resp.ok) {
-        let msg = `HTTP ${resp.status}`;
-        try { msg = (await resp.clone().json()).msg || msg; } catch (e) {}
-        alert("Acción no realizada: " + msg);
-      }
-      return resp;
-    }
-
-    async function sendAction(action, wsId) {
-      if (action === "revoke_keys") {
-        if (!confirm(`¿Revocar las claves simétricas de seguridad de la estación ${wsId}? La estación quedará FUERA DE SERVICIO y obligada a re-autenticarse.`)) {
-          return;
-        }
-      }
-      let payload = { action: action, ws: wsId };
-      if (action === "start") {
-        const durInput = prompt(`Duración del riego en segundos para ${wsId}:`, "10");
-        if (durInput === null) return;
-        const dur = parseInt(durInput, 10);
-        payload.duration = (!isNaN(dur) && dur > 0) ? dur : 10;
-        payload.op = "CENTRAL";
-      }
-      try {
-        const resp = await postAdminAction(`${API_BASE}/api/action`, payload);
-        if (resp.ok) {
-          fetchStatus();
-          fetchHistory();
-        }
-      } catch (err) {
-        alert("Error al enviar acción: " + err);
-      }
-    }
-
-    async function fetchOperators() {
-      try {
-        const resp = await fetch(`${API_BASE}/api/operators`);
-        if (!resp.ok) return;
-        const ops = await resp.json();
-        if (Array.isArray(ops)) {
-          cachedOperators = ops;
-          document.getElementById('statOperators').innerText = ops.length;
-        }
-      } catch (err) {}
-    }
-
-    function renderOperatorsAndWaterings(stations) {
-      // 1. Riegos en curso
-      const activeStations = stations.filter(s => s.status === "REGANDO" || s.pending_start);
-      const wateringBadge = document.getElementById('activeWateringsBadge');
-      wateringBadge.innerText = `${activeStations.length} activo${activeStations.length === 1 ? '' : 's'}`;
-
-      const wateringBody = document.getElementById('activeWateringsBody');
-      if (activeStations.length === 0) {
-        wateringBody.innerHTML = `<tr><td colspan="6" style="text-align: center; color: var(--text-muted);">No hay riegos en curso en este momento</td></tr>`;
-      } else {
-        wateringBody.innerHTML = activeStations.map(s => {
-          const startTime = s.start_time ? (s.start_time.split('T')[1] || s.start_time).slice(0, 8) : 'Iniciando...';
-          const stLabel = s.status === "REGANDO"
-            ? `<span class="st-regando">REGANDO (${escapeHtml(startTime)})</span>`
-            : `<span class="key-badge reg-ok">⏳ Pendiente confirmación Engine</span>`;
-          return `
-            <tr>
-              <td><strong>${escapeHtml(s.id)}</strong></td>
-              <td>${escapeHtml(s.location)}</td>
-              <td><strong>${escapeHtml(s.operator || 'CENTRAL')}</strong></td>
-              <td>${Number(s.flow || 0).toFixed(1)} L/min</td>
-              <td>${Number(s.vol || 0).toFixed(1)} L</td>
-              <td>${stLabel}</td>
-            </tr>
-          `;
-        }).join('');
-      }
-
-      // 2. Operarios FO
-      const opBody = document.getElementById('operatorsTableBody');
-      const activeByOp = {};
-      stations.forEach(s => {
-        if (s.operator && (s.status === "REGANDO" || s.pending_start)) {
-          if (!activeByOp[s.operator]) activeByOp[s.operator] = [];
-          activeByOp[s.operator].push(s);
-        }
+      Object.entries(weatherAlerts).forEach(([wsId, w]) => {
+        items.push(`<div class="log-line log-err">🚨 <strong>[ALERTA ACTIVA - ${escapeHtml(wsId)} (${escapeHtml(w.city)})]</strong> ${Number(w.temp).toFixed(1)}ºC (${escapeHtml(w.condition)}) — ${escapeHtml(w.reason)}</div>`);
       });
-
-      // Combinar operarios de BD con cualquier operario activo en estaciones
-      const allOps = [...cachedOperators];
-      Object.keys(activeByOp).forEach(opId => {
-        if (!allOps.some(o => o.id === opId)) {
-          allOps.push({ id: opId, name: opId === "CENTRAL" ? "Operador Consola Central" : `Operario ${opId}` });
-        }
+      wmAudits.slice().reverse().forEach(a => {
+        const cls = (a.action === "WEATHER_ALERT" || a.action === "WEATHER_ERROR") ? "log-err"
+          : (a.action === "WEATHER_FEED_LOST" ? "log-warn" : "log-weather");
+        items.push(`<div class="log-line ${cls}"><span class="log-time">[${escapeHtml(a.timestamp)}]</span> <span class="log-ws">[${escapeHtml(a.entity)}]</span> <strong>${escapeHtml(a.action)}:</strong> ${escapeHtml(a.description)} ${a.details ? `(${escapeHtml(a.details)})` : ''}</div>`);
       });
+      weatherMsgBox.innerHTML = items.join('');
+    }
+  }
+}
 
-      document.getElementById('statOperators').innerText = cachedOperators.length || allOps.length;
+function renderErrorsAndLogs(stations, weatherErrors, weatherFeed, logs) {
+  const feedLost = weatherFeed.status === "SIN_DATOS";
+  const feedLostText = feedLost
+    ? `WM_W no disponible: sin información meteorológica desde las ${escapeHtml(weatherFeed.last_update || '?')}. Se muestra el último clima válido; los riegos continúan.`
+    : '';
 
-      if (allOps.length === 0) {
-        opBody.innerHTML = `<tr><td colspan="4" style="text-align: center; color: var(--text-muted);">Sin operarios cargados</td></tr>`;
-      } else {
-        opBody.innerHTML = allOps.map(op => {
-          const assigned = activeByOp[op.id] || [];
-          const isWorking = assigned.length > 0;
-          const statusHtml = isWorking
-            ? `<span class="st-regando" style="font-size: 0.78rem; padding: 2px 8px;">🚿 REGANDO</span>`
-            : `<span class="key-badge key-active">✓ Disponible / En espera</span>`;
-          const wsListHtml = isWorking
-            ? assigned.map(s => `<strong>${escapeHtml(s.id)}</strong> (${Number(s.vol || 0).toFixed(1)} L)`).join(', ')
-            : `<span style="color: var(--text-muted);">—</span>`;
-          return `
-            <tr>
-              <td><strong>${escapeHtml(op.id)}</strong></td>
-              <td>${escapeHtml(op.name)}</td>
-              <td>${statusHtml}</td>
-              <td>${wsListHtml}</td>
-            </tr>
-          `;
-        }).join('');
+  const errorItems = [];
+  let activeIncidents = 0;
+
+  // 0. WM_W sin enviar datos y fallos activos de OpenWeather
+  if (feedLost) {
+    activeIncidents++;
+    errorItems.push(`<div class="log-line log-warn">📡 <strong>[WM_W]</strong> ${feedLostText}</div>`);
+  }
+  Object.values(weatherErrors).forEach(we => {
+    activeIncidents++;
+    errorItems.push(`<div class="log-line log-err">🌧️ <strong>[WM_W / ${escapeHtml(we.city)}]</strong> ${formatWeatherErrorText(we)}</div>`);
+  });
+
+  // 1. Estados anómalos actuales de estaciones y fallos del canal cifrado
+  stations.forEach(s => {
+    if (s.status === "FUGA") {
+      activeIncidents++;
+      errorItems.push(`<div class="log-line log-err">🚨 <strong>[${escapeHtml(s.id)}] ESTADO FUGA:</strong> ${escapeHtml(s.engine_reason || 'Avería o fuga detectada en la estación')}</div>`);
+    } else if (s.status === "FUERA DE SERVICIO") {
+      activeIncidents++;
+      const why = s.keys_revoked
+        ? 'Claves simétricas revocadas por Central: pendiente de re-autenticación con credencial renovada (opción k del Monitor)'
+        : (s.weather_alert
+            ? `Bloqueada por Alerta Climática (${s.weather_alert.reason})`
+            : 'Bloqueada por orden de Central');
+      errorItems.push(`<div class="log-line log-warn">⚠️ <strong>[${escapeHtml(s.id)}] FUERA DE SERVICIO:</strong> ${escapeHtml(why)}</div>`);
+    }
+    if (s.channel_error) {
+      activeIncidents++;
+      errorItems.push(`<div class="log-line log-err">🔐 <strong>[${escapeHtml(s.id)}]</strong> Imposible conectar con ${escapeHtml(s.id)}. Mensajes no comprensibles (desde las ${escapeHtml(s.channel_error.since)}, ${Number(s.channel_error.count)} tramas rechazadas). WS no disponible para nuevos riegos.</div>`);
+    }
+  });
+
+  // 2. Eventos de error/denegación en logs
+  const errKeywords = ["DENEGAD", "FUGA", "AVERÍA", "ERROR", "REVOCAD", "ALERTA", "DESCONECTAD", "RECHAZAD", "FALLO", "BLOQUEAD", "INTERRUMPID", "COMPRENSIBLE", "INTEGRIDAD", "IMPOSIBLE", "OPENWEATHER"];
+  logs.slice().reverse().forEach(l => {
+    const text = l.message || l.msg || "";
+    const upper = text.toUpperCase();
+    if (errKeywords.some(k => upper.includes(k))) {
+      const isCrit = upper.includes("FUGA") || upper.includes("DENEGAD") || upper.includes("REVOCAD") || upper.includes("ALERTA") || upper.includes("COMPRENSIBLE") || upper.includes("INTEGRIDAD");
+      errorItems.push(
+        `<div class="log-line ${isCrit ? 'log-err' : 'log-warn'}">` +
+        `<span class="log-time">[${escapeHtml(l.time || '')}]</span> ` +
+        `<span class="log-ws">[${escapeHtml(l.ws || 'CENTRAL')}]</span> ` +
+        `${escapeHtml(text)}</div>`
+      );
+    }
+  });
+
+  const alertsBadge = document.getElementById('alertsCountBadge');
+  if (alertsBadge) alertsBadge.innerText = `${errorItems.length} aviso${errorItems.length === 1 ? '' : 's'}`;
+
+  const tabErrCnt = document.getElementById('tab-err-cnt');
+  if (tabErrCnt) {
+    tabErrCnt.innerText = activeIncidents;
+    tabErrCnt.classList.toggle('visible', activeIncidents > 0);
+  }
+
+  const errorsBox = document.getElementById('errorsBox');
+  if (errorsBox) {
+    if (errorItems.length === 0) {
+      errorsBox.innerHTML = `<div class="log-line" style="color: var(--color-available);">✓ Sin errores ni avisos críticos en la Central.</div>`;
+    } else {
+      errorsBox.innerHTML = errorItems.slice(0, 25).join('');
+    }
+  }
+
+  // Feed de eventos de la vista mapa (Práctica 1)
+  const feed = document.getElementById('events-feed');
+  if (feed) {
+    if (logs.length === 0) {
+      feed.innerHTML = `<div style="color: var(--text-muted);">Sin eventos recientes.</div>`;
+    } else {
+      feed.innerHTML = logs.slice(-25).reverse().map(l => {
+        const msg = l.message !== undefined ? l.message : (l.msg || '');
+        const upper = msg.toUpperCase();
+        const isAlert = upper.includes("FUGA") || upper.includes("ERROR") || upper.includes("INTEGRIDAD") || upper.includes("REVOCAD") || upper.includes("ALERTA") || upper.includes("COMPRENSIBLE");
+        return `
+          <div class="event-item">
+            <span class="event-time">[${escapeHtml(l.time || '--:--:--')}]</span>
+            <span class="event-ws">${escapeHtml(l.ws || 'CENTRAL')}</span>
+            <span class="event-text" style="${isAlert ? 'color:#fca5a5;' : ''}">${escapeHtml(msg)}</span>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+
+  // Consola de la vista de tabla (Práctica 1)
+  const logBox = document.getElementById('logBox');
+  if (logBox && logs.length > 0) {
+    logBox.innerHTML = logs.map(l => {
+      const timePart = l.time ? `<span class="log-time">[${escapeHtml(l.time)}]</span> ` : '';
+      const wsPart = l.ws ? `<span class="log-ws">[${escapeHtml(l.ws)}]</span> ` : '';
+      const msgText = escapeHtml(l.message !== undefined ? l.message : (l.msg || ''));
+      return `<div class="log-line">${timePart}${wsPart}${msgText}</div>`;
+    }).join('');
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+}
+
+function renderAuditPanel(stations, audits) {
+  const channelErrStations = stations.filter(s => Boolean(s.channel_error));
+  const revokedStations = stations.filter(s => Boolean(s.keys_revoked));
+  const authStations = stations.filter(s => Boolean(s.has_key) && !s.keys_revoked);
+
+  const elAud = document.getElementById('statAudits');
+  if (elAud) elAud.innerText = audits.length;
+  const elCh = document.getElementById('statChannelErrors');
+  if (elCh) elCh.innerText = channelErrStations.length;
+  const elRev = document.getElementById('statRevoked');
+  if (elRev) elRev.innerText = revokedStations.length;
+  const elAuth = document.getElementById('statAuthOk');
+  if (elAuth) elAuth.innerText = authStations.length;
+
+  // Caja de incidencias de seguridad activas
+  const secBox = document.getElementById('securityIncidentsBox');
+  if (secBox) {
+    const secItems = [];
+    channelErrStations.forEach(s => {
+      secItems.push(`<div class="log-line log-err">🔐 <strong>[${escapeHtml(s.id)}] CANAL CIFRADO EN FALLO:</strong> Mensajes no comprensibles desde las ${escapeHtml(s.channel_error.since)} (${Number(s.channel_error.count)} tramas rechazadas). Riegos denegados hasta restablecer la clave simétrica.</div>`);
+    });
+    revokedStations.forEach(s => {
+      secItems.push(`<div class="log-line log-warn">🚫 <strong>[${escapeHtml(s.id)}] CLAVES REVOCADAS:</strong> Estación fuera de servicio; pendiente de re-autenticación con credencial renovada.</div>`);
+    });
+    audits.filter(a => /FAIL|REVOKE|REJECT|RESTORED|UNAUTHORIZED/i.test(a.action || '')).slice(-8).reverse().forEach(a => {
+      const cls = /FAIL|REJECT|UNAUTHORIZED/i.test(a.action) ? 'log-err' : (/REVOKE/i.test(a.action) ? 'log-warn' : 'log-weather');
+      secItems.push(`<div class="log-line ${cls}"><span class="log-time">[${escapeHtml(a.timestamp)}]</span> <span class="log-ws">[${escapeHtml(a.entity)}]</span> <strong>${escapeHtml(a.action)}:</strong> ${escapeHtml(a.description)} ${a.details ? `(${escapeHtml(a.details)})` : ''}</div>`);
+    });
+
+    if (secItems.length === 0) {
+      secBox.innerHTML = `<div class="log-line" style="color: var(--color-available);">✓ Sin incidencias de seguridad ni errores de canal activos.</div>`;
+    } else {
+      secBox.innerHTML = secItems.join('');
+    }
+  }
+
+  // Tabla completa de auditoría
+  const auditBody = document.getElementById('auditTableBody');
+  if (!auditBody) return;
+  if (audits.length === 0) {
+    auditBody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">Sin eventos de auditoría registrados</td></tr>`;
+  } else {
+    auditBody.innerHTML = audits.slice(-30).reverse().map(a => {
+      let actClass = "act-auth";
+      const act = String(a.action || '');
+      if (act.includes("FAIL") || act.includes("ALERT") || act.includes("LEAK") || act.includes("REJECT") || act.includes("ERROR")) actClass = "act-fail";
+      if (act.includes("REVOKE")) actClass = "act-revoke";
+      if (act.includes("WEATHER")) actClass = "act-weather";
+
+      return `
+        <tr>
+          <td class="font-mono" style="font-size: 0.8rem;">${escapeHtml(a.timestamp)}</td>
+          <td class="font-mono" style="font-size: 0.8rem;">${escapeHtml(a.source_ip)}</td>
+          <td><strong>${escapeHtml(a.entity)}</strong></td>
+          <td><span class="audit-action ${actClass}">${escapeHtml(a.action)}</span></td>
+          <td>${escapeHtml(a.description)} ${a.details ? `<small style="color: var(--text-muted); display: block; margin-top: 2px;">${escapeHtml(a.details)}</small>` : ''}</td>
+        </tr>
+      `;
+    }).join('');
+  }
+}
+
+// =========================================================================
+// CONTADORES DE CABECERA (Pills estilo Práctica 1)
+// =========================================================================
+function updateHeaderPills(stations, weatherAlerts, weatherErrors, weatherFeed) {
+  let cAvail = 0, cWater = 0, cLeak = 0, cBlock = 0, cOff = 0;
+  stations.forEach(s => {
+    if (s.status === "DISPONIBLE") cAvail++;
+    else if (s.status === "REGANDO") cWater++;
+    else if (s.status === "FUGA") cLeak++;
+    else if (s.status === "FUERA DE SERVICIO") cBlock++;
+    else if (s.status === "DESCONECTADA") cOff++;
+  });
+  document.getElementById('cnt-available').innerText = cAvail;
+  document.getElementById('cnt-watering').innerText = cWater;
+  document.getElementById('cnt-leak').innerText = cLeak;
+  document.getElementById('cnt-blocked').innerText = cBlock;
+  document.getElementById('cnt-offline').innerText = cOff;
+
+  const wAlertCnt = Object.keys(weatherAlerts).length;
+  const wIssueCnt = wAlertCnt + Object.keys(weatherErrors).length + (weatherFeed.status === "SIN_DATOS" ? 1 : 0);
+  document.getElementById('cnt-weather').innerText = wAlertCnt;
+
+  const wDot = document.getElementById('dot-weather');
+  if (wDot) wDot.classList.toggle('alert', wIssueCnt > 0);
+
+  const tabWeatherCnt = document.getElementById('tab-weather-cnt');
+  if (tabWeatherCnt) {
+    tabWeatherCnt.innerText = wIssueCnt;
+    tabWeatherCnt.classList.toggle('visible', wIssueCnt > 0);
+  }
+}
+
+// =========================================================================
+// SINCRONIZACIÓN CON API_CENTRAL
+// =========================================================================
+async function fetchOperators() {
+  try {
+    const resp = await fetch(`${API_BASE}/api/operators`);
+    if (!resp.ok) return;
+    const ops = await resp.json();
+    if (Array.isArray(ops)) {
+      cachedOperators = ops;
+      // Actualizar selector del simulador manteniendo la selección actual
+      const simOp = document.getElementById('sim-op');
+      if (simOp && ops.length > 0) {
+        const prev = simOp.value;
+        const optsHtml = ops.map(o => `<option value="${escapeHtml(o.id)}">${escapeHtml(o.id)} (${escapeHtml(o.name)})</option>`).join('') +
+          `<option value="FO-99">FO-99 (Operario NO registrado - Prueba denegación)</option>`;
+        if (simOp.dataset.sig !== String(ops.length)) {
+          simOp.innerHTML = optsHtml;
+          simOp.dataset.sig = String(ops.length);
+          if (prev) simOp.value = prev;
+        }
       }
+      renderOperatorsAndWaterings(allStations);
+    }
+  } catch (err) {}
+}
+
+async function fetchStatus() {
+  try {
+    const resp = await fetch(`${API_BASE}/api/status`);
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const data = await resp.json();
+
+    apiDisconnected = false;
+    const connEl = document.getElementById('connStatus');
+    if (connEl) {
+      connEl.innerText = "● CONECTADO A CENTRAL";
+      connEl.style.background = "#15803d";
+    }
+    const footerTime = document.getElementById('footer-time');
+    if (footerTime && data.timestamp) {
+      footerTime.innerText = 'Última actualización: ' + data.timestamp;
     }
 
-    async function fetchStatus() {
-      try {
-        const resp = await fetch(`${API_BASE}/api/status`);
-        if (!resp.ok) throw new Error("HTTP " + resp.status);
-        const data = await resp.json();
+    allStations = data.stations || [];
+    allLogs = data.logs || [];
+    allAudits = data.audits || [];
+    currentWeatherAlerts = data.weather_alerts || {};
+    currentWeatherStatus = data.weather_status || {};
+    currentWeatherErrors = data.weather_errors || {};
+    currentWeatherFeed = data.weather_feed || {};
 
-        document.getElementById('connStatus').innerText = "CONECTADO A CENTRAL";
-        document.getElementById('connStatus').style.background = "#15803d";
-
-        const stations = data.stations || [];
-        const weatherAlerts = data.weather_alerts || {};
-        const weatherStatus = data.weather_status || {};
-        const weatherErrors = data.weather_errors || {};
-        // Llegada de datos de WM_W (no es una alerta climática: no afecta a riegos ni estaciones)
-        const weatherFeed = data.weather_feed || {};
-        const feedLost = weatherFeed.status === "SIN_DATOS";
-        const feedLostText = feedLost
-          ? `WM_W no disponible: sin información meteorológica desde las ${escapeHtml(weatherFeed.last_update || '?')}. Se muestra el último clima válido; los riegos continúan.`
-          : '';
-        // Texto del error de OpenWeather tal como lo compone Central (detalle si el error es identificable)
-        const weatherErrorText = we => escapeHtml(we.message ||
-          `Imposible acceder al clima. Conexión con OpenWeather no disponible (${we.city}: ${we.detail || we.error}).`);
-        const logs = data.logs || [];
-        const audits = data.audits || [];
-
-        // Actualizar memoria de clima conocido a partir de weather_status, alertas activas y auditoría de WM_W
-        Object.keys(weatherStatus).forEach(wsId => {
-          lastKnownWeather[wsId] = { ...weatherStatus[wsId] };
-        });
-        audits.forEach(a => {
-          if (a.action === "WEATHER_ALERT" || a.action === "WEATHER_NORMAL") {
-            const m = (a.description || "").match(/en\s+([^()]+)\s*\(([-\d.]+)ºC,\s*([^)]+)\)/i);
-            if (m && a.entity && !lastKnownWeather[a.entity]) {
-              lastKnownWeather[a.entity] = {
-                city: m[1].trim(),
-                temp: parseFloat(m[2]),
-                condition: m[3].trim(),
-                timestamp: a.timestamp
-              };
-            }
-          }
-        });
-        Object.keys(weatherAlerts).forEach(wsId => {
-          lastKnownWeather[wsId] = { ...weatherAlerts[wsId] };
-        });
-
-        // Estadísticas
-        document.getElementById('statTotal').innerText = stations.length;
-        document.getElementById('statWatering').innerText = stations.filter(s => s.status === "REGANDO").length;
-        document.getElementById('statLeaks').innerText = stations.filter(s => s.status === "FUGA").length;
-        document.getElementById('statBlocked').innerText = stations.filter(s => s.status === "FUERA DE SERVICIO").length;
-        document.getElementById('statWeather').innerText = Object.keys(weatherAlerts).length;
-
-        // Renderizar Riegos en Curso y Operarios FO
-        renderOperatorsAndWaterings(stations);
-
-        // Tabla de estaciones (WS: registro, activación/estado, token/clave)
-        const tbody = document.getElementById('stationsTableBody');
-        if (stations.length === 0) {
-          tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--text-muted);">No hay estaciones registradas</td></tr>`;
-        } else {
-          tbody.innerHTML = stations.map(s => {
-            const hasKey = Boolean(s.has_key);
-            const isRevoked = Boolean(s.keys_revoked);  // estado real de revocación (API_Central)
-
-            // 1. Estado de Registro en WM_Registry (consultado por Central) y autenticación en Central
-            const authText = hasKey ? " · Autenticada en Central" : "";
-            const regBadge = s.registry_registered === true
-              ? `<span class="key-badge reg-ok">✓ Registrada en WM_Registry${authText}</span>`
-              : (s.registry_registered === false
-                  ? `<span class="key-badge reg-pending">✗ No registrada en WM_Registry</span>`
-                  : `<span class="key-badge reg-pending">? WM_Registry no disponible${authText}</span>`);
-
-            // 2. Estado de Activación y salud del Engine
-            const engineDetail = (s.status === "FUGA" && s.engine_reason)
-              ? `<div style="font-size: 0.75rem; color: #fca5a5; margin-top: 4px;">⚠️ ${escapeHtml(s.engine_reason)}</div>`
-              : (s.status === "FUERA DE SERVICIO"
-                  ? `<div style="font-size: 0.75rem; color: #fdba74; margin-top: 4px;">🔒 Desactivada / Bloqueada</div>`
-                  : (s.engine_ok
-                      ? `<div style="font-size: 0.75rem; color: #86efac; margin-top: 4px;">✓ Activa (Monitor + Engine OK)</div>`
-                      : ''));
-
-            // 3. Estado de Token / Clave Simétrica
-            const keyBadge = isRevoked
-              ? `<span class="key-badge key-revoked">🚫 Token / Clave Revocada (pendiente de re-autenticación)</span>`
-              : (hasKey
-                  ? `<span class="key-badge key-active">🔑 Token / Clave Activa (AES)</span>`
-                  : `<span class="key-badge key-revoked">⚪ Sin Token / Pendiente Auth</span>`);
-
-            const alertBadge = s.weather_alert
-              ? `<div class="alert-pill">❄️ Alerta Clima: ${escapeHtml(s.weather_alert.reason)}</div>`
-              : '';
-            // Estado del canal cifrado (independiente del estado operativo de la estación)
-            const channelBadge = s.channel_error
-              ? `<div class="alert-pill">🔐 Mensajes no comprensibles desde las ${escapeHtml(s.channel_error.since)}</div>`
-              : '';
-
-            return `
-              <tr>
-                <td><strong>${escapeHtml(s.id)}</strong></td>
-                <td>${escapeHtml(s.location)} ${alertBadge}</td>
-                <td>${regBadge}</td>
-                <td>
-                  <span class="${getStatusClass(s.status)}">${escapeHtml(s.status)}</span>
-                  ${engineDetail}
-                </td>
-                <td>${keyBadge} ${channelBadge}</td>
-                <td>${Number(s.flow || 0).toFixed(1)} L/min</td>
-                <td>${Number(s.vol || 0).toFixed(1)} L</td>
-                <td>${escapeHtml(s.operator || '—')}</td>
-                <td style="white-space: nowrap;">
-                  ${s.status === 'DISPONIBLE'
-                    ? `<button class="btn btn-primary" onclick="sendAction('start', '${escapeHtml(s.id)}')" title="Iniciar riego en ${escapeHtml(s.id)}">▶ Regar</button>`
-                    : ''}
-                  <button class="btn btn-warning" onclick="sendAction('revoke_keys', '${escapeHtml(s.id)}')" title="Revocar claves simétricas ante supuesta vulnerabilidad">
-                    🔑 Restaurar Claves
-                  </button>
-                  ${s.status === 'FUERA DE SERVICIO'
-                    ? `<button class="btn btn-success" onclick="sendAction('activate', '${escapeHtml(s.id)}')">Activar</button>`
-                    : `<button class="btn btn-danger" onclick="sendAction('block', '${escapeHtml(s.id)}')">Bloquear</button>`}
-                </td>
-              </tr>
-            `;
-          }).join('');
+    // Actualizar memoria de clima conocido a partir de weather_status, alertas activas y auditoría de WM_W
+    Object.keys(currentWeatherStatus).forEach(wsId => {
+      lastKnownWeather[wsId] = { ...currentWeatherStatus[wsId] };
+    });
+    allAudits.forEach(a => {
+      if (a.action === "WEATHER_ALERT" || a.action === "WEATHER_NORMAL") {
+        const matchObj = (a.description || "").match(/en\s+([^()]+)\s*\(([-\d.]+)ºC,\s*([^)]+)\)/i);
+        if (matchObj && a.entity && !lastKnownWeather[a.entity]) {
+          lastKnownWeather[a.entity] = {
+            city: matchObj[1].trim(),
+            temp: parseFloat(matchObj[2]),
+            condition: matchObj[3].trim(),
+            timestamp: a.timestamp
+          };
         }
-
-        // Panel de Clima (WM_W)
-        const weatherGrid = document.getElementById('weatherGrid');
-        if (stations.length === 0) {
-          weatherGrid.innerHTML = `<div style="color: var(--text-muted);">Sin datos de clima</div>`;
-        } else {
-          weatherGrid.innerHTML = stations.map(s => {
-            const wInfo = weatherAlerts[s.id];
-            const known = wInfo || lastKnownWeather[s.id];
-            const hasAlert = !!wInfo;
-            const tempStr = (known && typeof known.temp === 'number' && !isNaN(known.temp))
-              ? `${known.temp.toFixed(1)} ºC`
-              : 'Clima OK (≥ 0ºC)';
-            const condStr = known && known.condition ? known.condition : 'Sin precipitaciones';
-            const cityStr = known && known.city ? known.city : s.location;
-
-            return `
-              <div class="weather-card ${hasAlert ? 'has-alert' : ''}">
-                <div style="font-weight: 700; color: var(--color-primary);">${escapeHtml(s.id)} — ${escapeHtml(cityStr)}</div>
-                <div style="font-size: 1.4rem; font-weight: 700; margin: 4px 0;">${escapeHtml(tempStr)}</div>
-                <div style="color: var(--text-muted); font-size: 0.85rem;">Condición: ${escapeHtml(condStr)}</div>
-                ${hasAlert
-                  ? `<div class="alert-pill">⚠️ ALERTA WM_W: ${escapeHtml(wInfo.reason)}</div>`
-                  : `<div style="color: var(--color-green); font-size: 0.8rem; margin-top: 6px;">✓ Clima favorable para riego</div>`}
-              </div>
-            `;
-          }).join('');
-        }
-
-        // Mensajes y Alertas de WM_W
-        const weatherMsgBox = document.getElementById('weatherMessagesBox');
-        const wmAudits = audits.filter(a => ["WEATHER_ALERT", "WEATHER_NORMAL", "WEATHER_ERROR", "WEATHER_RESTORED",
-                                             "WEATHER_ERROR_CLEARED", "WEATHER_FEED_LOST", "WEATHER_FEED_RESTORED"].includes(a.action));
-        const wmLogs = logs.filter(l => {
-          const text = (l.message || l.msg || "").toUpperCase();
-          return text.includes("METEOROLÓGICA") || text.includes("CLIMA") || text.includes("WM_W") || text.includes("OPENWEATHER");
-        });
-
-        if (!feedLost && wmAudits.length === 0 && wmLogs.length === 0 && Object.keys(weatherAlerts).length === 0 && Object.keys(weatherErrors).length === 0) {
-          weatherMsgBox.innerHTML = `<div class="log-line" style="color: var(--text-muted);">Sin alertas ni notificaciones de WM_W registradas hasta el momento.</div>`;
-        } else {
-          const items = [];
-          if (feedLost) {
-            items.push(`<div class="log-line log-warn">📡 <strong>[WM_W SIN DATOS]</strong> ${feedLostText}</div>`);
-          }
-          Object.values(weatherErrors).forEach(we => {
-            items.push(`<div class="log-line log-err">⚠️ <strong>[OPENWEATHER - ${escapeHtml(we.city)}]</strong> ${weatherErrorText(we)}</div>`);
-          });
-          Object.entries(weatherAlerts).forEach(([wsId, w]) => {
-            items.push(`<div class="log-line log-err">🚨 <strong>[ALERTA ACTIVA - ${escapeHtml(wsId)} (${escapeHtml(w.city)})]</strong> ${ Number(w.temp).toFixed(1) }ºC (${escapeHtml(w.condition)}) — ${escapeHtml(w.reason)}</div>`);
-          });
-          wmAudits.slice().reverse().forEach(a => {
-            const cls = (a.action === "WEATHER_ALERT" || a.action === "WEATHER_ERROR") ? "log-err"
-                      : (a.action === "WEATHER_FEED_LOST" ? "log-warn" : "log-weather");
-            items.push(`<div class="log-line ${cls}"><span class="log-time">[${escapeHtml(a.timestamp)}]</span> <span class="log-ws">[${escapeHtml(a.entity)}]</span> <strong>${escapeHtml(a.action)}:</strong> ${escapeHtml(a.description)} ${a.details ? `(${escapeHtml(a.details)})` : ''}</div>`);
-          });
-          weatherMsgBox.innerHTML = items.join('');
-        }
-
-        // Errores y Avisos Relevantes de la Central
-        const errorsBox = document.getElementById('errorsBox');
-        const errorItems = [];
-
-        // 0. WM_W sin enviar datos y fallos activos de acceso a OpenWeather reportados por WM_W
-        if (feedLost) {
-          errorItems.push(`<div class="log-line log-warn">📡 <strong>[WM_W]</strong> ${feedLostText}</div>`);
-        }
-        Object.values(weatherErrors).forEach(we => {
-          errorItems.push(`<div class="log-line log-err">🌧️ <strong>[WM_W / ${escapeHtml(we.city)}]</strong> ${weatherErrorText(we)}</div>`);
-        });
-
-        // 1. Estados anómalos actuales de estaciones
-        stations.forEach(s => {
-          if (s.status === "FUGA") {
-            errorItems.push(`<div class="log-line log-err">🚨 <strong>[${escapeHtml(s.id)}] ESTADO FUGA:</strong> ${escapeHtml(s.engine_reason || 'Avería o fuga detectada en la estación')}</div>`);
-          } else if (s.status === "FUERA DE SERVICIO") {
-            const why = s.keys_revoked
-              ? 'Claves simétricas revocadas por Central: pendiente de re-autenticación con credencial renovada (opción k del Monitor)'
-              : (s.weather_alert
-                  ? `Bloqueada por Alerta Climática (${s.weather_alert.reason})`
-                  : 'Bloqueada por orden de Central');
-            errorItems.push(`<div class="log-line log-warn">⚠️ <strong>[${escapeHtml(s.id)}] FUERA DE SERVICIO:</strong> ${escapeHtml(why)}</div>`);
-          }
-          // Fallo vigente del canal cifrado: se muestra mientras persista y desaparece al restablecerse
-          if (s.channel_error) {
-            errorItems.push(`<div class="log-line log-err">🔐 <strong>[${escapeHtml(s.id)}]</strong> Imposible conectar con ${escapeHtml(s.id)}. Mensajes no comprensibles (desde las ${escapeHtml(s.channel_error.since)}, ${Number(s.channel_error.count)} tramas rechazadas). WS no disponible para nuevos riegos.</div>`);
-          }
-        });
-
-        // 2. Eventos de error/denegación en logs y auditoría
-        const errKeywords = ["DENEGAD", "FUGA", "AVERÍA", "ERROR", "REVOCAD", "ALERTA", "DESCONECTAD", "RECHAZAD", "FALLO", "BLOQUEAD", "INTERRUMPID", "COMPRENSIBLE", "INTEGRIDAD", "IMPOSIBLE", "OPENWEATHER"];
-        logs.slice().reverse().forEach(l => {
-          const text = l.message || l.msg || "";
-          const upper = text.toUpperCase();
-          if (errKeywords.some(k => upper.includes(k))) {
-            const isCrit = upper.includes("FUGA") || upper.includes("DENEGAD") || upper.includes("REVOCAD") || upper.includes("ALERTA") || upper.includes("COMPRENSIBLE") || upper.includes("INTEGRIDAD");
-            errorItems.push(
-              `<div class="log-line ${isCrit ? 'log-err' : 'log-warn'}">` +
-              `<span class="log-time">[${escapeHtml(l.time || '')}]</span> ` +
-              `<span class="log-ws">[${escapeHtml(l.ws || 'CENTRAL')}]</span> ` +
-              `${escapeHtml(text)}</div>`
-            );
-          }
-        });
-
-        document.getElementById('alertsCountBadge').innerText = `${errorItems.length} aviso${errorItems.length === 1 ? '' : 's'}`;
-        if (errorItems.length === 0) {
-          errorsBox.innerHTML = `<div class="log-line" style="color: var(--color-green);">✓ Sin errores ni avisos críticos en la Central.</div>`;
-        } else {
-          errorsBox.innerHTML = errorItems.slice(0, 25).join('');
-        }
-
-        // Auditoría
-        const auditBody = document.getElementById('auditTableBody');
-        if (audits.length === 0) {
-          auditBody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">Sin eventos de auditoría registrados</td></tr>`;
-        } else {
-          auditBody.innerHTML = audits.slice(-12).reverse().map(a => {
-            let actClass = "act-auth";
-            if (a.action.includes("FAIL") || a.action.includes("ALERT") || a.action.includes("LEAK") || a.action.includes("REJECT")) actClass = "act-fail";
-            if (a.action.includes("REVOKE")) actClass = "act-revoke";
-            if (a.action.includes("WEATHER")) actClass = "act-weather";
-
-            return `
-              <tr>
-                <td style="font-family: monospace; font-size: 0.82rem;">${escapeHtml(a.timestamp)}</td>
-                <td>${escapeHtml(a.source_ip)}</td>
-                <td><strong>${escapeHtml(a.entity)}</strong></td>
-                <td><span class="audit-action ${actClass}">${escapeHtml(a.action)}</span></td>
-                <td>${escapeHtml(a.description)} ${a.details ? `<small style="color: var(--text-muted); display: block;">${escapeHtml(a.details)}</small>` : ''}</td>
-              </tr>
-            `;
-          }).join('');
-        }
-
-        // Logs operacionales en vivo (soporta tanto {time, ws, message} de API_Central como {msg})
-        const logBox = document.getElementById('logBox');
-        if (logs.length > 0) {
-          logBox.innerHTML = logs.map(l => {
-            const timePart = l.time ? `<span class="log-time">[${escapeHtml(l.time)}]</span> ` : '';
-            const wsPart = l.ws ? `<span class="log-ws">[${escapeHtml(l.ws)}]</span> ` : '';
-            const msgText = escapeHtml(l.message !== undefined ? l.message : (l.msg || ''));
-            return `<div class="log-line">${timePart}${wsPart}${msgText}</div>`;
-          }).join('');
-          logBox.scrollTop = logBox.scrollHeight;
-        }
-
-      } catch (err) {
-        document.getElementById('connStatus').innerText = "API_Central NO DISPONIBLE: imposible obtener datos de Central";
-        document.getElementById('connStatus').style.background = "#dc2626";
       }
+    });
+    Object.keys(currentWeatherAlerts).forEach(wsId => {
+      lastKnownWeather[wsId] = { ...currentWeatherAlerts[wsId] };
+    });
+
+    // Actualizar selector de estaciones en el simulador si cambió
+    const simSelect = document.getElementById('sim-ws');
+    if (simSelect && simSelect.children.length !== allStations.length) {
+      const prevWs = simSelect.value;
+      simSelect.innerHTML = allStations.map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.id)} (${escapeHtml(s.location)})</option>`).join('');
+      if (prevWs) simSelect.value = prevWs;
     }
 
-    async function fetchHistory() {
-      try {
-        const resp = await fetch(`${API_BASE}/api/history`);
-        if (!resp.ok) return;
-        const history = await resp.json();
-        const tbody = document.getElementById('historyTableBody');
-        if (!history || history.length === 0) {
-          tbody.innerHTML = `<tr><td colspan="6" style="text-align: center; color: var(--text-muted);">Sin historial de riegos</td></tr>`;
-        } else {
-          tbody.innerHTML = history.slice(0, 10).map(h => `
-            <tr>
-              <td>#${escapeHtml(h.id)}</td>
-              <td><strong>${escapeHtml(h.ws_id)}</strong></td>
-              <td>${escapeHtml(h.operator_id)}</td>
-              <td>${Number(h.total_vol).toFixed(2)} L</td>
-              <td>${escapeHtml(h.duration_sec)} s</td>
-              <td>${escapeHtml(h.reason)}</td>
-            </tr>
-          `).join('');
-        }
-      } catch (err) {}
+    updateHeaderPills(allStations, currentWeatherAlerts, currentWeatherErrors, currentWeatherFeed);
+    renderGlobalBanners();
+    renderMap();
+    renderDetails();
+    renderStationsTable();
+    renderOperatorsAndWaterings(allStations);
+    renderWeatherPanel(allStations, currentWeatherAlerts, currentWeatherErrors, currentWeatherFeed, allAudits, allLogs);
+    renderErrorsAndLogs(allStations, currentWeatherErrors, currentWeatherFeed, allLogs);
+    renderAuditPanel(allStations, allAudits);
+  } catch (err) {
+    apiDisconnected = true;
+    const connEl = document.getElementById('connStatus');
+    if (connEl) {
+      connEl.innerText = "● API_Central NO DISPONIBLE: imposible obtener datos de Central";
+      connEl.style.background = "#dc2626";
     }
+    renderGlobalBanners();
+  }
+}
 
-    // Intervalo de sondeo periódico
-    fetchOperators();
-    fetchStatus();
+async function fetchHistory() {
+  const tbody = document.getElementById('historyTableBody');
+  if (!tbody) return;
+  try {
+    const resp = await fetch(`${API_BASE}/api/history`);
+    if (!resp.ok) return;
+    const history = await resp.json();
+    if (!Array.isArray(history) || history.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="8" style="text-align: center; color: var(--text-muted);">No hay riegos archivados aún.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = history.map(r => {
+      const startFmt = r.start_time ? (String(r.start_time).split('T')[1] || r.start_time) : '—';
+      const endFmt = r.end_time ? (String(r.end_time).split('T')[1] || r.end_time) : '—';
+      const badgeCls = r.reason === 'TIME' ? 'badge-DISPONIBLE' : 'badge-FUGA';
+      return `
+        <tr>
+          <td class="font-mono">#${escapeHtml(r.id)}</td>
+          <td><strong>${escapeHtml(r.ws_id)}</strong></td>
+          <td>${escapeHtml(r.operator_id)}</td>
+          <td class="font-mono" style="font-size:0.8rem;">${escapeHtml(startFmt)}</td>
+          <td class="font-mono" style="font-size:0.8rem;">${escapeHtml(endFmt)}</td>
+          <td class="font-mono">${Number(r.total_vol || 0).toFixed(2)} L</td>
+          <td class="font-mono">${escapeHtml(r.duration_sec)} s</td>
+          <td><span class="status-badge ${badgeCls}">${escapeHtml(r.reason)}</span></td>
+        </tr>
+      `;
+    }).join('');
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align: center; color: #ef4444;">Error cargando historial de base de datos.</td></tr>`;
+  }
+}
+
+// Simulador interactivo de FO en navegador (recuperado de Práctica 1, adaptado a R2)
+async function simRequestWatering() {
+  const op = document.getElementById('sim-op').value;
+  const ws = document.getElementById('sim-ws').value;
+  const dur = parseInt(document.getElementById('sim-dur').value || '10', 10);
+  const box = document.getElementById('sim-progress-box');
+
+  if (!ws) {
+    box.innerHTML = `<span style="color:#ef4444;">No hay ninguna estación disponible en el selector.</span>`;
+    return;
+  }
+
+  box.innerHTML = `<span style="color:#38bdf8;">[1/4] Operario ${escapeHtml(op)} enviando solicitud de riego para ${escapeHtml(ws)} (${escapeHtml(dur)}s)...</span><br>`;
+
+  const resp = await postAdminAction(`${API_BASE}/api/action`, { action: 'start', ws, duration: dur, op });
+  if (!resp.ok) {
+    let errDetail = `HTTP ${resp.status}`;
+    try { errDetail = (await resp.clone().json()).msg || errDetail; } catch (e) {}
+    box.innerHTML += `<span style="color:#ef4444;">Solicitud denegada por CENTRAL: ${escapeHtml(errDetail)}</span><br>`;
+    return;
+  }
+
+  setTimeout(() => {
+    box.innerHTML += `<span style="color:#4ade80;">[2/4] CENTRAL: Verificando operario, canal cifrado y disponibilidad de ${escapeHtml(ws)}...</span><br>`;
+  }, 600);
+
+  setTimeout(() => {
+    box.innerHTML += `<span style="color:#38bdf8;">[3/4] Riego en curso en ${escapeHtml(ws)}. Recibiendo telemetría continua...</span><br>`;
+  }, 1500);
+
+  setTimeout(() => {
+    box.innerHTML += `<span style="color:#f59e0b; font-weight:bold;">[4/4] Servicio concluido: Resumen generado y guardado en SQLite.</span><br>`;
     fetchHistory();
-    setInterval(fetchStatus, 1500);
-    setInterval(fetchOperators, 5000);
-    setInterval(fetchHistory, 5000);
-  </script>
+  }, (dur + 2) * 1000);
+
+  fetchStatus();
+}
+
+// Intervalo de sondeo periódico
+fetchOperators();
+fetchStatus();
+fetchHistory();
+setInterval(fetchStatus, 1500);
+setInterval(fetchOperators, 5000);
+setInterval(fetchHistory, 5000);
+</script>
 </body>
 </html>
