@@ -800,6 +800,7 @@
           <span class="legend-item"><span class="pill-dot dot-offline"></span> Descon.</span>
           <span class="legend-item">❄️/🌧️ Alerta Clima</span>
           <span class="legend-item">🔐 Error Canal</span>
+          <span class="legend-item">📍 Posiciones ilustrativas (esquema de la Práctica 1): la ubicación real figura en la ficha de cada estación</span>
         </div>
       </div>
 
@@ -1100,7 +1101,7 @@
               <th>Nombre</th>
               <th>Estado Actual</th>
               <th>Estación Asignada</th>
-              <th>Riegos Realizados</th>
+              <th>Riegos en curso</th>
             </tr>
           </thead>
           <tbody id="operatorsTableBody">
@@ -1244,7 +1245,8 @@ function escapeHtml(rawVal) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function updateClock() {
@@ -1561,7 +1563,7 @@ function renderDetails() {
   }
 
   document.getElementById('detail-id').innerText = s.id;
-  document.getElementById('detail-loc').innerText = s.location || "Sin datos";
+  document.getElementById('detail-loc').innerText = s.location ? `📍 Ubicación real: ${s.location}` : "📍 Ubicación real: sin datos";
   document.getElementById('detail-flow').innerText = Number(s.flow || 0).toFixed(1);
   document.getElementById('detail-vol').innerText = Number(s.vol || 0).toFixed(1);
   document.getElementById('detail-op').innerText = s.operator
@@ -1792,7 +1794,10 @@ function renderOperatorsAndWaterings(stations) {
         const wsListHtml = isWorking
           ? assigned.map(s => `<strong>${escapeHtml(s.id)}</strong> (${Number(s.vol || 0).toFixed(1)} L)`).join(', ')
           : `<span style="color: var(--text-muted);">—</span>`;
-        const totalW = op.waterings !== undefined ? escapeHtml(op.waterings) : '—';
+        // /api/operators devuelve en 'waterings' la LISTA de riegos en curso del operario (no un total)
+        const activeCount = Array.isArray(op.waterings) ? op.waterings.length
+          : (Number.isFinite(op.waterings) ? op.waterings : assigned.length);
+        const totalW = escapeHtml(activeCount);
         return `
           <tr>
             <td class="font-mono"><strong>${escapeHtml(op.id)}</strong></td>
