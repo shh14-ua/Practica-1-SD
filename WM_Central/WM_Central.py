@@ -107,6 +107,11 @@ class WMCentral:
         self.weather_status: Dict[str, Dict[str, Any]] = {}
         # Errores de acceso a OpenWeather reportados por WM_W {city_key: error_info}
         self.weather_service_errors: Dict[str, Dict[str, Any]] = {}
+        # Llegada de información de WM_W (independiente de las alertas y del estado de las WS):
+        # instante de la última notificación autenticada recibida y aviso de "sin datos" vigente
+        self._weather_feed_last: Optional[float] = None
+        self._weather_feed_last_str: Optional[str] = None
+        self._weather_feed_stale = False
         # Estado del CANAL CIFRADO (independiente del estado operativo de la WS): estaciones cuyos
         # mensajes por socket no se pueden descifrar con su clave vigente {ws_id: {"since", "count"}}.
         # Mientras una WS figure aquí se deniegan sus riegos; sale al recibir un mensaje correcto,
@@ -765,6 +770,19 @@ class WMCentral:
         st.pop("interrupted_watering", None)
         st.pop("pending_weather_stop", None)
 
+    # Motivo con el que WM_W retira el aviso de una ciudad que deja de consultar (campo 'detail')
+    WEATHER_CITY_REMOVED_DETAIL = "ciudad retirada de la configuración de WM_W"
+
+    @staticmethod
+    def weather_error_text(city: str, error_code: str, detail: str) -> str:
+        """Texto de la guía de corrección para fallos de conexión con OpenWeather; para errores
+        identificables (ciudad inexistente, clave, límite de consultas...) se muestra el detalle."""
+        connectivity = error_code in ("SIN_RED", "TIMEOUT") or error_code.startswith("HTTP 5")
+        if connectivity or not detail:
+            return (f"Imposible acceder al clima. Conexión con OpenWeather no disponible "
+                    f"({city}: {detail or error_code}).")
+        return f"Imposible acceder al clima de {city}: {detail} ({error_code})."
+
     def handle_weather_error(self, city: str, error_code: str, detail: str = "", source_ip: str = ""):
         """Registra o limpia un aviso de inaccesibilidad a OpenWeather enviado por WM_W
         sin alterar ni cancelar las alertas climáticas ni el último clima real conocido."""
@@ -777,18 +795,80 @@ class WMCentral:
                     "city": city_clean,
                     "error": error_code,
                     "detail": detail or "Conexión con OpenWeather no disponible",
+                    "message": self.weather_error_text(city_clean, error_code, detail),
                     "timestamp": datetime.now().strftime("%H:%M:%S"),
                 }
                 if not prev or prev.get("error") != error_code:
-                    msg = f"Imposible acceder al clima. Conexión con OpenWeather no disponible ({city_clean}: {detail or error_code})."
+                    msg = self.weather_error_text(city_clean, error_code, detail)
                     self.log(msg)
                     self.audit_event("WM_W", source_ip or "WM_W", "WEATHER_ERROR", msg)
             else:
                 if key in self.weather_service_errors:
                     self.weather_service_errors.pop(key, None)
-                    msg = f"Conexión con OpenWeather restaurada para {city_clean}."
+                    if detail == self.WEATHER_CITY_REMOVED_DETAIL:
+                        msg = (f"Aviso de clima retirado para {city_clean}: la ciudad ya no se consulta "
+                               f"(configuración de WM_W modificada).")
+                        action = "WEATHER_ERROR_CLEARED"
+                    else:
+                        msg = f"Conexión con OpenWeather restaurada para {city_clean}."
+                        action = "WEATHER_RESTORED"
                     self.log(msg)
-                    self.audit_event("WM_W", source_ip or "WM_W", "WEATHER_RESTORED", msg)
+                    self.audit_event("WM_W", source_ip or "WM_W", action, msg)
+
+    # --------------------------------------------------------------------------
+    # LLEGADA DE INFORMACIÓN DE WM_W (detección de caída de WM_W)
+    # --------------------------------------------------------------------------
+    # Sin notificaciones de WM_W durante este tiempo (envía cada 4 s) se avisa de que no hay datos
+    WEATHER_FEED_STALE_SECONDS = float(os.getenv("WM_W_STALE_SECONDS", "15") or "15")
+
+    def weather_feed_seen(self, source_ip: str = ""):
+        """Notificación autenticada de WM_W recibida: si había aviso de "sin datos" se retira."""
+        now = time.time()
+        with self.lock:
+            self._weather_feed_last = now
+            self._weather_feed_last_str = datetime.now().strftime("%H:%M:%S")
+            was_stale, self._weather_feed_stale = self._weather_feed_stale, False
+        if was_stale:
+            msg = "WM_W vuelve a enviar información meteorológica a Central."
+            self.log(msg)
+            self.audit_event("WM_W", source_ip or "WM_W", "WEATHER_FEED_RESTORED", msg)
+
+    def check_weather_feed(self):
+        """Avisa UNA vez por episodio si WM_W ha dejado de enviar datos. No cambia el estado de las
+        WS, no bloquea riegos, no toca las alertas vigentes y conserva el último clima válido."""
+        with self.lock:
+            last = self._weather_feed_last
+            if last is None or self._weather_feed_stale:
+                return
+            if time.time() - last < self.WEATHER_FEED_STALE_SECONDS:
+                return
+            self._weather_feed_stale = True
+            last_str = self._weather_feed_last_str
+        msg = (f"WM_W no disponible: sin información meteorológica desde las {last_str} "
+               f"(más de {self.WEATHER_FEED_STALE_SECONDS:g} s). Se conserva el último clima válido; "
+               f"los riegos continúan y las alertas vigentes no cambian.")
+        self.log(msg)
+        self.audit_event("WM_W", "CENTRAL", "WEATHER_FEED_LOST", msg)
+
+    def weather_feed_view(self) -> Dict[str, Any]:
+        """Estado de la llegada de datos de WM_W para API_Central y el Front."""
+        with self.lock:
+            last = self._weather_feed_last
+            if last is None:
+                status = "SIN_CONTACTO"
+            else:
+                status = "SIN_DATOS" if self._weather_feed_stale else "OK"
+            return {"status": status, "last_update": self._weather_feed_last_str,
+                    "seconds_since_update": None if last is None else int(time.time() - last),
+                    "stale_after_seconds": self.WEATHER_FEED_STALE_SECONDS}
+
+    def run_weather_feed_watchdog(self, interval: float = 5.0):
+        while self.running:
+            time.sleep(interval)
+            try:
+                self.check_weather_feed()
+            except Exception:
+                pass
 
     def handle_weather_alert(self, ws_id: str, city: str, temp: float, cond: str,
                              alert_active: bool, reason: str, source_ip: str = ""):
@@ -2373,6 +2453,7 @@ class WMCentral:
                                 "weather_alerts": central_self.weather_alerts,
                                 "weather_status": central_self.weather_status,
                                 "weather_errors": central_self.weather_service_errors,
+                                "weather_feed": central_self.weather_feed_view(),
                                 "logs": central_self.recent_logs[-25:],
                                 "audits": central_self.recent_audits[-25:],
                                 "timestamp": datetime.now().strftime("%H:%M:%S")
@@ -2404,6 +2485,7 @@ class WMCentral:
                                 "weather_status": dict(central_self.weather_status),
                                 "weather_alerts": dict(central_self.weather_alerts),
                                 "weather_errors": dict(central_self.weather_service_errors),
+                                "weather_feed": central_self.weather_feed_view(),
                                 **central_self.weather_status
                             })
                         if res == "history" and len(parts) == 2:
@@ -2430,6 +2512,7 @@ class WMCentral:
                         central_self.log(f"Notificación climática RECHAZADA desde {ip} ({msg})")
                     return self._send_json(code, {"status": "unauthorized" if code == 401 else "disabled",
                                                   "msg": msg})
+                central_self.weather_feed_seen(self._client_ip())
                 data, err = self._read_json()
                 if err:
                     return self._send_json(400, {"status": "invalid", "msg": err})
@@ -2543,6 +2626,7 @@ class WMCentral:
                 code, msg = central_self._check_weather_token(self.headers)
                 if code:
                     return self._send_json(code, {"status": "unauthorized" if code == 401 else "disabled", "msg": msg})
+                central_self.weather_feed_seen(self._client_ip())
                 data, err = self._read_json()
                 if err:
                     return self._send_json(400, {"status": "invalid", "msg": err})
@@ -2740,6 +2824,7 @@ class WMCentral:
         # 2. Hilos de Consumidores y Publicadores Kafka
         threading.Thread(target=self.run_kafka_requests_consumer, daemon=True).start()
         threading.Thread(target=self.run_registry_status_poller, daemon=True).start()
+        threading.Thread(target=self.run_weather_feed_watchdog, daemon=True).start()
         threading.Thread(target=self.run_kafka_events_consumer, daemon=True).start()
         threading.Thread(target=self.run_kafka_status_publisher, daemon=True).start()
 

@@ -99,6 +99,7 @@ class WeatherControlOffice:
                     if cities is not None:
                         self.cities = cities
                         self.log(f"Ciudades cargadas correctamente desde {file_path}: {self.cities}")
+                        self._check_query_budget()
                         return
                     self.log(f"Error: {file_path} no tiene el formato {{\"WS-01\": \"Ciudad\", ...}}.")
                 except Exception as e:
@@ -115,6 +116,7 @@ class WeatherControlOffice:
                 "WS-05": "Helsinki"
             }
             self.save_cities()
+            self._check_query_budget()
 
     def reload_cities_if_changed(self):
         """Aplica sin reiniciar los cambios hechos a mano en el fichero de ciudades. Si el fichero no
@@ -143,6 +145,79 @@ class WeatherControlOffice:
                     self.manual_overrides.pop(ws_id, None)  # nueva ciudad: datos reales
             self.cities = cities
             self.log(f"Fichero de ciudades modificado: nueva configuración {self.cities}")
+        self._on_cities_changed()
+
+    # --------------------------------------------------------------------------
+    # CAMBIOS DE CIUDADES: LÍMITES DE OPENWEATHER Y ERRORES DE CIUDADES RETIRADAS
+    # --------------------------------------------------------------------------
+    # Plan gratuito de OpenWeather (Current weather data): consultas por minuto y por mes
+    OW_FREE_CALLS_PER_MIN = int(os.getenv("OPENWEATHER_MAX_CALLS_PER_MIN", "60") or "60")
+    OW_FREE_CALLS_PER_MONTH = 1_000_000
+    # Motivo enviado en 'detail' al retirar el aviso de error de una ciudad que ya no se consulta
+    CITY_REMOVED_DETAIL = "ciudad retirada de la configuración de WM_W"
+
+    def _configured_city_keys(self) -> set:
+        with self.lock:
+            return {c.strip().lower() for c in self.cities.values() if c and c.strip()}
+
+    def _check_query_budget(self):
+        """Avisa (una vez por configuración) si las ciudades DISTINTAS configuradas pueden superar el
+        límite de consultas de OpenWeather. Se cuenta una consulta por ciudad distinta y ciclo: varias
+        WS pueden compartir ciudad sin coste adicional. La frecuencia de 4 s no se modifica."""
+        distinct = len(self._configured_city_keys())
+        if distinct == getattr(self, "_budget_checked_for", None):
+            return
+        self._budget_checked_for = distinct
+        if distinct == 0 or self.interval <= 0:
+            return
+        per_min = distinct * 60.0 / self.interval
+        per_day = per_min * 60 * 24
+        if per_min > self.OW_FREE_CALLS_PER_MIN:
+            self.log(f"AVISO: {distinct} ciudades distintas configuradas generan {per_min:.0f} consultas/min a "
+                     f"OpenWeather (una por ciudad cada {self.interval:g} s), por encima del límite de "
+                     f"{self.OW_FREE_CALLS_PER_MIN}/min del plan gratuito: OpenWeather responderá 429 en parte "
+                     f"de las consultas. Con este intervalo el máximo son "
+                     f"{int(self.OW_FREE_CALLS_PER_MIN * self.interval // 60)} ciudades distintas.")
+        else:
+            def miles(n: float) -> str:
+                return f"{n:,.0f}".replace(",", ".")
+            self.log(f"Consultas a OpenWeather: {distinct} ciudades distintas -> {per_min:.0f}/min "
+                     f"(límite {self.OW_FREE_CALLS_PER_MIN}/min), unas {miles(per_day)}/día "
+                     f"(el límite mensual de {miles(self.OW_FREE_CALLS_PER_MONTH)} se alcanzaría en "
+                     f"{self.OW_FREE_CALLS_PER_MONTH / per_day:.0f} días de uso continuo).")
+
+    def _on_cities_changed(self):
+        """Tras cambiar las ciudades (fichero o menú): comprueba el límite de consultas y retira los
+        avisos de error de las ciudades que ya no se consultan. Nunca toca alertas climáticas ni
+        errores de ciudades que sigan configuradas."""
+        self._check_query_budget()
+        self.clear_errors_of_unconfigured_cities()
+
+    def clear_errors_of_unconfigured_cities(self):
+        """Retira en Central los avisos de error de OpenWeather de ciudades no configuradas: las que
+        WM_W tenía registradas y las que Central conserve de una ejecución anterior de WM_W."""
+        configured = self._configured_city_keys()
+        # Nombre de ciudad tal como lo publica Central (con sus mayúsculas) o la clave local
+        stale = {c.strip().lower(): c for c in self._central_error_cities()
+                 if c.strip().lower() not in configured}
+        with self.lock:
+            for k in [k for k in self.ow_errors if k not in configured]:
+                self.ow_errors.pop(k, None)
+                stale.setdefault(k, k)
+        for key, city in stale.items():
+            if self._central_request("POST", "/api/weather/error",
+                                     {"city": city, "error": "", "detail": self.CITY_REMOVED_DETAIL}) in (200, 201, 204):
+                self.log(f"Aviso de error de OpenWeather retirado para '{city}': la ciudad ya no está configurada.")
+
+    def _central_error_cities(self) -> list:
+        """Ciudades con aviso de error de OpenWeather publicado en API_Central (GET /api/weather)."""
+        try:
+            with urllib.request.urlopen(f"{self.central_api_url}/api/weather", timeout=3.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            errors = data.get("weather_errors") or {}
+            return [str(v.get("city") or k) for k, v in errors.items() if isinstance(v, dict)]
+        except Exception:
+            return []
 
     def save_cities(self):
         """Guarda la configuración actual de ciudades en el archivo JSON."""
@@ -165,6 +240,7 @@ class WeatherControlOffice:
             self.manual_overrides.pop(clean_id, None)
             self.save_cities()
             self.log(f"Ubicación de {clean_id} actualizada a: '{clean_city}'")
+        self._on_cities_changed()
 
     # --------------------------------------------------------------------------
     # CONSULTA A OPENWEATHER Y ANÁLISIS CLIMÁTICO
@@ -178,6 +254,23 @@ class WeatherControlOffice:
         "TIMEOUT": "OpenWeather no respondió a tiempo",
         "RESPUESTA_NO_VALIDA": "respuesta de OpenWeather no válida",
     }
+
+    @staticmethod
+    def is_connectivity_error(error: str) -> bool:
+        """True si el fallo es de conexión con OpenWeather (sin red, sin respuesta o error del servicio);
+        False si es un error identificable de la petición (ciudad inexistente, clave, límite...)."""
+        if error in ("SIN_RED", "TIMEOUT"):
+            return True
+        return error.startswith("HTTP 5")
+
+    @classmethod
+    def weather_error_message(cls, city: str, error: str, text: str) -> str:
+        """Texto del error: el de la guía de corrección para fallos de conexión y, para errores
+        identificables, el mismo inicio con el detalle concreto."""
+        if cls.is_connectivity_error(error):
+            return (f"Imposible acceder al clima. Conexión con OpenWeather no disponible "
+                    f"(sin dato válido para '{city}': {text}).")
+        return f"Imposible acceder al clima de '{city}': sin dato válido de OpenWeather ({text}, {error})."
 
     def fetch_openweather(self, city: str) -> tuple:
         """Consulta 'Current weather data' de OpenWeather para una ciudad.
@@ -286,8 +379,7 @@ class WeatherControlOffice:
                 self.ow_errors.pop(key, None)
         if error and error != previous:
             text = self.OW_ERROR_TEXT.get(error, f"error de OpenWeather ({error})")
-            self.log(f"Imposible acceder al clima. Conexión con OpenWeather no disponible (sin dato válido de OpenWeather para '{city}': {text}). "
-                     f"Central conserva el último estado conocido.")
+            self.log(f"{self.weather_error_message(city, error, text)} Central conserva el último estado conocido.")
             self._central_request("POST", "/api/weather/error", {"city": city, "error": error, "detail": text})
         elif not error and previous:
             self.log(f"OpenWeather vuelve a responder para '{city}'.")
@@ -416,6 +508,8 @@ class WeatherControlOffice:
     def run_monitoring_loop(self):
         self.log(f"Iniciando ciclo meteorológico. Sondeo a OpenWeather cada {self.interval}s.")
         self.log(f"API Central configurada en: {self.central_api_url}")
+        # Avisos de error que Central conserve de ciudades que esta configuración ya no consulta
+        self.clear_errors_of_unconfigured_cities()
         while self.running:
             start_time = time.time()
             try:

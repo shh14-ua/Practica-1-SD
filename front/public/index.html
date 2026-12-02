@@ -693,6 +693,15 @@
         const weatherAlerts = data.weather_alerts || {};
         const weatherStatus = data.weather_status || {};
         const weatherErrors = data.weather_errors || {};
+        // Llegada de datos de WM_W (no es una alerta climática: no afecta a riegos ni estaciones)
+        const weatherFeed = data.weather_feed || {};
+        const feedLost = weatherFeed.status === "SIN_DATOS";
+        const feedLostText = feedLost
+          ? `WM_W no disponible: sin información meteorológica desde las ${escapeHtml(weatherFeed.last_update || '?')}. Se muestra el último clima válido; los riegos continúan.`
+          : '';
+        // Texto del error de OpenWeather tal como lo compone Central (detalle si el error es identificable)
+        const weatherErrorText = we => escapeHtml(we.message ||
+          `Imposible acceder al clima. Conexión con OpenWeather no disponible (${we.city}: ${we.detail || we.error}).`);
         const logs = data.logs || [];
         const audits = data.audits || [];
 
@@ -827,24 +836,29 @@
 
         // Mensajes y Alertas de WM_W
         const weatherMsgBox = document.getElementById('weatherMessagesBox');
-        const wmAudits = audits.filter(a => a.action === "WEATHER_ALERT" || a.action === "WEATHER_NORMAL" || a.action === "WEATHER_ERROR" || a.action === "WEATHER_RESTORED");
+        const wmAudits = audits.filter(a => ["WEATHER_ALERT", "WEATHER_NORMAL", "WEATHER_ERROR", "WEATHER_RESTORED",
+                                             "WEATHER_ERROR_CLEARED", "WEATHER_FEED_LOST", "WEATHER_FEED_RESTORED"].includes(a.action));
         const wmLogs = logs.filter(l => {
           const text = (l.message || l.msg || "").toUpperCase();
           return text.includes("METEOROLÓGICA") || text.includes("CLIMA") || text.includes("WM_W") || text.includes("OPENWEATHER");
         });
 
-        if (wmAudits.length === 0 && wmLogs.length === 0 && Object.keys(weatherAlerts).length === 0 && Object.keys(weatherErrors).length === 0) {
+        if (!feedLost && wmAudits.length === 0 && wmLogs.length === 0 && Object.keys(weatherAlerts).length === 0 && Object.keys(weatherErrors).length === 0) {
           weatherMsgBox.innerHTML = `<div class="log-line" style="color: var(--text-muted);">Sin alertas ni notificaciones de WM_W registradas hasta el momento.</div>`;
         } else {
           const items = [];
+          if (feedLost) {
+            items.push(`<div class="log-line log-warn">📡 <strong>[WM_W SIN DATOS]</strong> ${feedLostText}</div>`);
+          }
           Object.values(weatherErrors).forEach(we => {
-            items.push(`<div class="log-line log-err">⚠️ <strong>[OPENWEATHER NO DISPONIBLE - ${escapeHtml(we.city)}]</strong> Imposible acceder al clima. Conexión con OpenWeather no disponible (${escapeHtml(we.detail || we.error)}).</div>`);
+            items.push(`<div class="log-line log-err">⚠️ <strong>[OPENWEATHER - ${escapeHtml(we.city)}]</strong> ${weatherErrorText(we)}</div>`);
           });
           Object.entries(weatherAlerts).forEach(([wsId, w]) => {
             items.push(`<div class="log-line log-err">🚨 <strong>[ALERTA ACTIVA - ${escapeHtml(wsId)} (${escapeHtml(w.city)})]</strong> ${ Number(w.temp).toFixed(1) }ºC (${escapeHtml(w.condition)}) — ${escapeHtml(w.reason)}</div>`);
           });
           wmAudits.slice().reverse().forEach(a => {
-            const cls = (a.action === "WEATHER_ALERT" || a.action === "WEATHER_ERROR") ? "log-err" : "log-weather";
+            const cls = (a.action === "WEATHER_ALERT" || a.action === "WEATHER_ERROR") ? "log-err"
+                      : (a.action === "WEATHER_FEED_LOST" ? "log-warn" : "log-weather");
             items.push(`<div class="log-line ${cls}"><span class="log-time">[${escapeHtml(a.timestamp)}]</span> <span class="log-ws">[${escapeHtml(a.entity)}]</span> <strong>${escapeHtml(a.action)}:</strong> ${escapeHtml(a.description)} ${a.details ? `(${escapeHtml(a.details)})` : ''}</div>`);
           });
           weatherMsgBox.innerHTML = items.join('');
@@ -854,9 +868,12 @@
         const errorsBox = document.getElementById('errorsBox');
         const errorItems = [];
 
-        // 0. Fallos activos de acceso a OpenWeather reportados por WM_W
+        // 0. WM_W sin enviar datos y fallos activos de acceso a OpenWeather reportados por WM_W
+        if (feedLost) {
+          errorItems.push(`<div class="log-line log-warn">📡 <strong>[WM_W]</strong> ${feedLostText}</div>`);
+        }
         Object.values(weatherErrors).forEach(we => {
-          errorItems.push(`<div class="log-line log-err">🌧️ <strong>[WM_W / ${escapeHtml(we.city)}]</strong> Imposible acceder al clima. Conexión con OpenWeather no disponible (${escapeHtml(we.detail || we.error)}).</div>`);
+          errorItems.push(`<div class="log-line log-err">🌧️ <strong>[WM_W / ${escapeHtml(we.city)}]</strong> ${weatherErrorText(we)}</div>`);
         });
 
         // 1. Estados anómalos actuales de estaciones
