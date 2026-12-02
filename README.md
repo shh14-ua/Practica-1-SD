@@ -128,9 +128,23 @@ python3 -c "import secrets; print(secrets.token_urlsafe(24))"   # genere un valo
 - Los tres scripts leen `.env` automáticamente. Nunca se versionan `.env` ni `WM_W/api_key.txt` (están en `.gitignore` y `.dockerignore`).
 - No reutilice valores publicados en versiones anteriores del repositorio.
 
+**Paso 1.0b — Dirección pública (despliegue entre máquinas):**
+En la máquina Cloud (p. ej. EC2 con Elastic IP) defina en `.env` la IP pública o el DNS con el que conectan los PCs de laboratorio:
+```bash
+KAFKA_PUBLIC_HOST=<IP_O_DNS_PUBLICO>   # dirección que Kafka anuncia a WM_FO y WM_WS_E
+WM_REGISTRY_SAN=<IP_O_DNS_PUBLICO>     # incluida en el certificado HTTPS del Registry
+WM_CENTRAL_SAN=<IP_O_DNS_PUBLICO>      # incluida en el certificado TLS de Central
+```
+- Kafka tiene dos *listeners*: `INTERNAL` (`kafka:19092`, solo para Central dentro de la red de Docker) y `EXTERNAL` (`:9092`), que anuncia `KAFKA_PUBLIC_HOST:9092`. Si no se define, anuncia `localhost` y solo funciona con todos los módulos en la misma máquina.
+- Si la IP pública cambia (instancia sin Elastic IP), hay que actualizar las tres variables, recrear los contenedores y volver a copiar los certificados a los Monitores.
+- Puertos a abrir en el cortafuegos (Security Group): `3000` (Front), `8080` (API_Central), `5000` (sockets TLS de los Monitores), `5500` (WM_Registry HTTPS) y `9092` (Kafka). Se recomienda limitar el origen a la red del laboratorio.
+- La memoria de la JVM de Kafka está acotada (`KAFKA_HEAP_OPTS`, por defecto `-Xms256m -Xmx512m`) para que todo el núcleo quepa en una instancia pequeña.
+- Kafka, WM_Registry, WM_Central y el Front tienen `restart: unless-stopped`: se relanzan si fallan o tras reiniciar la máquina, pero una parada manual (`docker compose stop <servicio>` o `docker kill`) se respeta, para poder simular la caída de un componente.
+
 Para desplegar todo el núcleo con Docker Compose:
 ```bash
-docker compose up -d
+docker compose up -d --build
+docker compose ps
 ```
 O de forma manual por terminales:
 
