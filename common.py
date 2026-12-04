@@ -327,6 +327,42 @@ def parse_host_port_pair(args_list: list, start_idx: int) -> Tuple[str, int, int
     raise ValueError(f"No se pudo determinar host y puerto a partir del argumento '{first}'.")
 
 
+MENU_REDRAW_MIN_INTERVAL = 1.5  # s: señales SIGWINCH más seguidas no repiten el menú
+
+
+def install_menu_redraw(menu_text) -> bool:
+    """Vuelve a mostrar el menú interactivo al recibir SIGWINCH (señal de 'cambio de tamaño del terminal').
+    'docker attach' no repite la salida anterior: deploy/lab.sh envía SIGWINCH al conectarse para que el
+    menú aparezca sin pulsar Enter. menu_text() devuelve el texto a mostrar (menú y, si lo hay, el prompt).
+    Se escribe directamente en el descriptor de salida (os.write) para no chocar con un print en curso de
+    otro hilo; la línea que el usuario esté escribiendo no se pierde (la conserva el terminal).
+    SIGWINCH se ignora por defecto: enviarlo a un proceso sin este manejador no le afecta.
+    Solo puede instalarse desde el hilo principal; devuelve False si no es posible."""
+    import os
+    import signal
+    import threading
+    if not hasattr(signal, "SIGWINCH") or threading.current_thread() is not threading.main_thread():
+        return False
+
+    import time
+    last = [0.0]
+
+    def _redraw(signum, frame):
+        # Varias señales seguidas (el propio 'docker attach' ajusta el tamaño del terminal y además
+        # lab.sh envía SIGWINCH) producen un único redibujado
+        now = time.monotonic()
+        if now - last[0] < MENU_REDRAW_MIN_INTERVAL:
+            return
+        last[0] = now
+        try:
+            os.write(sys.stdout.fileno(), menu_text().encode("utf-8", "replace"))
+        except Exception:
+            pass
+
+    signal.signal(signal.SIGWINCH, _redraw)
+    return True
+
+
 def safe_db_path(db_path: str) -> str:
     """Devuelve una ruta compatible con SQLite para evitar bloqueos en rutas de red UNC de Windows."""
     import os, tempfile

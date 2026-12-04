@@ -1,0 +1,29 @@
+# ------------------------------------------------------------------------------
+# Despliegue de la parte Cloud en AWS (instancia WM-Central)
+#
+# En esta instancia: WM_Registry, WM_Central/API_Central y Front.
+# Kafka: se usa el broker EXISTENTE de la instancia Broker-Kafka (no se arranca ningún Kafka aquí).
+#
+# Uso (en la instancia, dentro del repositorio, con .env creado a partir de .env.example):
+#   sudo docker compose -f docker-compose.yml -f docker-compose.aws.yml up -d --build
+#
+# Sin secretos: los tokens (WM_ADMIN_TOKEN, WM_WEATHER_TOKEN) y los SAN de los certificados se
+# leen de .env, que nunca se sube al repositorio. Requiere Docker Compose v2.24 o posterior (!override).
+# ------------------------------------------------------------------------------
+services:
+  kafka:
+    # Kafka local desactivado: solo se activaría con --profile local-only (nunca en AWS)
+    profiles: [local-only]
+
+  central:
+    # Nombre propio para no chocar con el contenedor "wm_central" de la práctica 1 (se conserva intacto)
+    container_name: wm_central_r2
+    # Sin dependencia del Kafka local: solo depende del Registry de esta instancia
+    depends_on: !override
+      registry:
+        condition: service_started
+    # Listener INTERNAL del broker (IP privada de Broker-Kafka dentro de la VPC).
+    # Se puede cambiar con KAFKA_AWS_BOOTSTRAP en .env si la instancia del broker cambia de IP.
+    command: python WM_Central/WM_Central.py 5000 ${KAFKA_AWS_BOOTSTRAP:-172.31.32.90:19092} --web-port 8080 --db /data/central.db --cert /data/certs/central_cert.pem --key /data/certs/central_key.pem
+    environment:
+      KAFKA_BOOTSTRAP: ${KAFKA_AWS_BOOTSTRAP:-172.31.32.90:19092}

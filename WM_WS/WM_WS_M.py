@@ -30,6 +30,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from common import (
+    install_menu_redraw,
     client_handshake, server_handshake, request_socket,
     parse_addr, COLOR_BOLD, COLOR_RESET
 )
@@ -574,19 +575,27 @@ class WSMonitor:
     # --------------------------------------------------------------------------
     # 5. MENÚ INTERACTIVO EN CONSOLA (SEGÚN ESPECIFICACIÓN PÁG. 4)
     # --------------------------------------------------------------------------
+    def _menu_text(self) -> str:
+        lines = [
+            "=" * 60,
+            f"  {COLOR_BOLD}MONITOR ESTACIÓN {self.ws_id} — MENÚ DE CONTROL{COLOR_RESET}",
+            "  Opciones disponibles:",
+            "    r  -> Registrarse en WM_Registry (Canal seguro HTTPS)",
+            "    b  -> Darse de baja en WM_Registry",
+            "    a  -> Autenticarse en WM_Central y recibir clave simétrica",
+            "    k  -> Re-autenticarse ante revocación de claves",
+            "    x  -> Simular cambio de clave simétrica en la WS / Restaurar clave correcta",
+            "    s  -> Ver estado de seguridad (credencial y clave simétrica)",
+            "    q  -> Salir",
+            "=" * 60,
+        ]
+        return "\n" + "\n".join(lines) + "\n\n"
+
     def run_cli_menu(self):
         time.sleep(0.5)
-        print("\n" + "=" * 60)
-        print(f"  {COLOR_BOLD}MONITOR ESTACIÓN {self.ws_id} — MENÚ DE CONTROL{COLOR_RESET}")
-        print("  Opciones disponibles:")
-        print("    r  -> Registrarse en WM_Registry (Canal seguro HTTPS)")
-        print("    b  -> Darse de baja en WM_Registry")
-        print("    a  -> Autenticarse en WM_Central y recibir clave simétrica")
-        print("    k  -> Re-autenticarse ante revocación de claves")
-        print("    x  -> Simular cambio de clave simétrica en la WS / Restaurar clave correcta")
-        print("    s  -> Ver estado de seguridad (credencial y clave simétrica)")
-        print("    q  -> Salir")
-        print("=" * 60 + "\n")
+        print(self._menu_text(), end="", flush=True)
+        # Al conectarse con 'docker attach' (deploy/lab.sh attach) se recibe SIGWINCH: se vuelve a mostrar el menú
+        install_menu_redraw(self._menu_text)
 
         while self.running:
             try:

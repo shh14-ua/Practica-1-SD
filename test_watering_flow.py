@@ -105,6 +105,18 @@ class FakeSocket:
                 self.peer.peer_closed = True
             self.tx.put(None)
 
+    def shutdown(self, how):
+        """Como socket.shutdown(SHUT_RDWR): corta la conexión sin liberar el descriptor. Despierta al
+        hilo bloqueado en recv() (recibe b"") y el otro extremo ve el cierre. Central lo usa al
+        sustituir la conexión anterior de una WS que se re-autentica antes de detectar su cierre."""
+        if self.closed:
+            raise OSError(9, "Bad file descriptor")
+        if self.peer:
+            self.peer.peer_closed = True
+        self.peer_closed = True
+        self.rx.put(None)       # despierta el recv() propio
+        self.tx.put(None)       # EOF para el otro extremo
+
 
 def fake_socket_pair(p1=11111, p2=22222):
     q1 = queue.Queue()

@@ -520,6 +520,7 @@
 
   /* EVENTS FEED */
   .events-feed {
+    overflow-anchor: none;
     max-height: 220px;
     overflow-y: auto;
     display: flex;
@@ -562,6 +563,10 @@
     border-radius: 12px;
     overflow-x: auto;
   }
+  /* Auditoría: desplazamiento propio (cabecera fija) para poder leer eventos anteriores aunque
+     la tabla esté al final de la página y se refresque cada 1,5 s */
+  #auditTableScroll { max-height: 560px; overflow-y: auto; overflow-anchor: none; }
+  #auditTableScroll thead th { position: sticky; top: 0; z-index: 1; }
   table {
     width: 100%;
     border-collapse: collapse;
@@ -600,6 +605,7 @@
 
   /* CONSOLE & LOG BOX */
   .console-box {
+    overflow-anchor: none;   /* la posición la gestiona renderKeepingScroll */
     background: #060911;
     border: 1px solid var(--border-color);
     border-radius: 8px;
@@ -1065,7 +1071,8 @@
         <span>🛡️ Registro Estructurado de Auditoría (Audit Log)</span>
         <span style="color: var(--text-muted);">Autenticación, tokens, integridad, clima y estado</span>
       </div>
-      <div class="table-container">
+      <div id="auditSourceInfo" style="font-size: 0.78rem; color: var(--text-muted); margin: -4px 0 8px;"></div>
+      <div class="table-container" id="auditTableScroll">
         <table>
           <thead>
             <tr>
@@ -1249,6 +1256,69 @@ function escapeHtml(rawVal) {
     .replace(/'/g, "&#39;");
 }
 
+/*
+ * Sustituye el contenido de un panel que se actualiza cada pocos segundos SIN mover lo que el
+ * usuario está leyendo:
+ *  - Si está siguiendo lo último (al final en 'bottom', arriba en 'top'), los eventos nuevos
+ *    aparecen automáticamente. Es el comportamiento inicial.
+ *  - Si se ha desplazado a eventos anteriores, se mantiene en pantalla la misma línea aunque
+ *    entren eventos nuevos o se descarten los más antiguos.
+ *  - Si el contenido no ha cambiado, no se toca el DOM (tampoco se pierde una selección de texto).
+ * El modo "seguir lo último" se recuerda por panel: así funciona también en pestañas ocultas, que
+ * no tienen tamaño hasta que se abren (al abrirlas se muestra lo último si se estaba siguiendo).
+ * box: elemento con scroll (o null para el scroll de la página); target: donde va el HTML.
+ */
+const SCROLL_EDGE_PX = 24;
+
+function isAtNewestEdge(box, newestAt, target) {
+  if (!box) return target.getBoundingClientRect().top >= -SCROLL_EDGE_PX;
+  if (newestAt === 'bottom') return box.scrollHeight - box.clientHeight - box.scrollTop <= SCROLL_EDGE_PX;
+  return box.scrollTop <= SCROLL_EDGE_PX;
+}
+
+function renderKeepingScroll(box, html, newestAt, target) {
+  target = target || box;
+  if (!target) return;
+  const scroller = box || document.scrollingElement || document.documentElement;
+  const visible = box ? box.clientHeight > 0 : target.getClientRects().length > 0;
+  if (box && !box.__followInit) {           // por defecto se siguen los eventos nuevos
+    box.__followInit = true;
+    box.__follow = true;
+    box.addEventListener('scroll', () => {
+      if (box.clientHeight > 0) box.__follow = isAtNewestEdge(box, newestAt, target);
+    }, { passive: true });
+  }
+  if (box) {                                // visible desde el refresco anterior: manda la posición real
+    if (visible && box.__wasVisible) box.__follow = isAtNewestEdge(box, newestAt, target);
+    box.__wasVisible = visible;
+  }
+  const following = box ? box.__follow : isAtNewestEdge(null, newestAt, target);
+  const toEdge = () => { if (box && box.clientHeight > 0) box.scrollTop = newestAt === 'bottom' ? box.scrollHeight : 0; };
+  if (target.__lastHtml === html) {         // sin cambios: solo se recoloca si sigue lo último
+    if (following) toEdge();
+    return;
+  }
+  const viewTop = box ? box.getBoundingClientRect().top : 0;
+  let anchor = null;
+  if (!following && visible) {
+    for (const child of target.children) {  // primera línea visible y su desplazamiento
+      const r = child.getBoundingClientRect();
+      if (r.bottom > viewTop) { anchor = { text: child.textContent, offset: r.top - viewTop }; break; }
+    }
+  }
+  target.innerHTML = html;
+  target.__lastHtml = html;
+  if (following) { toEdge(); return; }
+  if (!anchor) return;
+  let best = null;                          // la misma línea (la más próxima si hay textos repetidos)
+  for (const child of target.children) {
+    if (child.textContent !== anchor.text) continue;
+    const delta = child.getBoundingClientRect().top - viewTop - anchor.offset;
+    if (best === null || Math.abs(delta) < Math.abs(best)) best = delta;
+  }
+  if (best) scroller.scrollTop += best;
+}
+
 function updateClock() {
   const now = new Date();
   const el = document.getElementById('clock');
@@ -1270,6 +1340,7 @@ function switchTab(tabId) {
 
   if (tabId === 'tab-hist') fetchHistory();
   if (tabId === 'tab-ops') fetchOperators();
+  if (tabId === 'tab-audit') fetchAuditLog();
 }
 
 function focusStationOnMap(wsId) {
@@ -1888,7 +1959,7 @@ function renderWeatherPanel(stations, weatherAlerts, weatherErrors, weatherFeed,
     });
 
     if (!feedLost && wmAudits.length === 0 && wmLogs.length === 0 && Object.keys(weatherAlerts).length === 0 && Object.keys(weatherErrors).length === 0) {
-      weatherMsgBox.innerHTML = `<div class="log-line" style="color: var(--text-muted);">Sin alertas ni notificaciones de WM_W registradas hasta el momento.</div>`;
+      renderKeepingScroll(weatherMsgBox, `<div class="log-line" style="color: var(--text-muted);">Sin alertas ni notificaciones de WM_W registradas hasta el momento.</div>`, 'top');
     } else {
       const items = [];
       if (feedLost) {
@@ -1905,7 +1976,7 @@ function renderWeatherPanel(stations, weatherAlerts, weatherErrors, weatherFeed,
           : (a.action === "WEATHER_FEED_LOST" ? "log-warn" : "log-weather");
         items.push(`<div class="log-line ${cls}"><span class="log-time">[${escapeHtml(a.timestamp)}]</span> <span class="log-ws">[${escapeHtml(a.entity)}]</span> <strong>${escapeHtml(a.action)}:</strong> ${escapeHtml(a.description)} ${a.details ? `(${escapeHtml(a.details)})` : ''}</div>`);
       });
-      weatherMsgBox.innerHTML = items.join('');
+      renderKeepingScroll(weatherMsgBox, items.join(''), 'top');
     }
   }
 }
@@ -1977,9 +2048,9 @@ function renderErrorsAndLogs(stations, weatherErrors, weatherFeed, logs) {
   const errorsBox = document.getElementById('errorsBox');
   if (errorsBox) {
     if (errorItems.length === 0) {
-      errorsBox.innerHTML = `<div class="log-line" style="color: var(--color-available);">✓ Sin errores ni avisos críticos en la Central.</div>`;
+      renderKeepingScroll(errorsBox, `<div class="log-line" style="color: var(--color-available);">✓ Sin errores ni avisos críticos en la Central.</div>`, 'top');
     } else {
-      errorsBox.innerHTML = errorItems.slice(0, 25).join('');
+      renderKeepingScroll(errorsBox, errorItems.slice(0, 25).join(''), 'top');
     }
   }
 
@@ -1987,9 +2058,9 @@ function renderErrorsAndLogs(stations, weatherErrors, weatherFeed, logs) {
   const feed = document.getElementById('events-feed');
   if (feed) {
     if (logs.length === 0) {
-      feed.innerHTML = `<div style="color: var(--text-muted);">Sin eventos recientes.</div>`;
+      renderKeepingScroll(feed, `<div style="color: var(--text-muted);">Sin eventos recientes.</div>`, 'top');
     } else {
-      feed.innerHTML = logs.slice(-25).reverse().map(l => {
+      renderKeepingScroll(feed, logs.slice(-25).reverse().map(l => {
         const msg = l.message !== undefined ? l.message : (l.msg || '');
         const upper = msg.toUpperCase();
         const isAlert = upper.includes("FUGA") || upper.includes("ERROR") || upper.includes("INTEGRIDAD") || upper.includes("REVOCAD") || upper.includes("ALERTA") || upper.includes("COMPRENSIBLE");
@@ -2000,20 +2071,21 @@ function renderErrorsAndLogs(stations, weatherErrors, weatherFeed, logs) {
             <span class="event-text" style="${isAlert ? 'color:#fca5a5;' : ''}">${escapeHtml(msg)}</span>
           </div>
         `;
-      }).join('');
+      }).join(''), 'top');
     }
   }
 
   // Consola de la vista de tabla (Práctica 1)
   const logBox = document.getElementById('logBox');
   if (logBox && logs.length > 0) {
-    logBox.innerHTML = logs.map(l => {
+    // Antes se forzaba aquí scrollTop = scrollHeight en cada refresco (cada 1,5 s): el usuario no
+    // podía leer eventos anteriores. Ahora solo se baja al final si ya estaba al final.
+    renderKeepingScroll(logBox, logs.map(l => {
       const timePart = l.time ? `<span class="log-time">[${escapeHtml(l.time)}]</span> ` : '';
       const wsPart = l.ws ? `<span class="log-ws">[${escapeHtml(l.ws)}]</span> ` : '';
       const msgText = escapeHtml(l.message !== undefined ? l.message : (l.msg || ''));
       return `<div class="log-line">${timePart}${wsPart}${msgText}</div>`;
-    }).join('');
-    logBox.scrollTop = logBox.scrollHeight;
+    }).join(''), 'bottom');
   }
 }
 
@@ -2023,7 +2095,7 @@ function renderAuditPanel(stations, audits) {
   const authStations = stations.filter(s => Boolean(s.has_key) && !s.keys_revoked);
 
   const elAud = document.getElementById('statAudits');
-  if (elAud) elAud.innerText = audits.length;
+  if (elAud && !Array.isArray(auditLog)) elAud.innerText = audits.length;   // con /api/audit: renderAuditTable
   const elCh = document.getElementById('statChannelErrors');
   if (elCh) elCh.innerText = channelErrStations.length;
   const elRev = document.getElementById('statRevoked');
@@ -2047,36 +2119,110 @@ function renderAuditPanel(stations, audits) {
     });
 
     if (secItems.length === 0) {
-      secBox.innerHTML = `<div class="log-line" style="color: var(--color-available);">✓ Sin incidencias de seguridad ni errores de canal activos.</div>`;
+      renderKeepingScroll(secBox, `<div class="log-line" style="color: var(--color-available);">✓ Sin incidencias de seguridad ni errores de canal activos.</div>`, 'top');
     } else {
-      secBox.innerHTML = secItems.join('');
+      renderKeepingScroll(secBox, secItems.join(''), 'top');
     }
   }
 
-  // Tabla completa de auditoría
-  const auditBody = document.getElementById('auditTableBody');
-  if (!auditBody) return;
-  if (audits.length === 0) {
-    auditBody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">Sin eventos de auditoría registrados</td></tr>`;
-  } else {
-    auditBody.innerHTML = audits.slice(-30).reverse().map(a => {
-      let actClass = "act-auth";
-      const act = String(a.action || '');
-      if (act.includes("FAIL") || act.includes("ALERT") || act.includes("LEAK") || act.includes("REJECT") || act.includes("ERROR")) actClass = "act-fail";
-      if (act.includes("REVOKE")) actClass = "act-revoke";
-      if (act.includes("WEATHER")) actClass = "act-weather";
+  // La tabla completa de auditoría se obtiene de /api/audit (renderAuditTable)
+  renderAuditTable();
+}
 
-      return `
+/*
+ * Pestaña de auditoría: los últimos eventos que conserva Central (hasta 100) desde /api/audit, en
+ * lugar de los 25 que incluye /api/status. Solo se consulta mientras la pestaña está abierta, al
+ * ritmo del refresco general y sin solapar peticiones. Si /api/audit falla se muestran los datos
+ * de /api/status (o los últimos obtenidos) y se indica en la cabecera de la tabla.
+ */
+let auditLog = null;              // respuesta de /api/audit
+let auditLogError = null;
+let auditLogUpdated = null;
+let auditFetchInFlight = false;
+
+function isTabActive(tabId) {
+  const el = document.getElementById(tabId);
+  return !!el && el.classList.contains('active');
+}
+
+async function fetchAuditLog() {
+  if (auditFetchInFlight || !isTabActive('tab-audit')) return;
+  auditFetchInFlight = true;
+  try {
+    const resp = await fetch(`${API_BASE}/api/audit`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    if (!Array.isArray(data)) throw new Error('respuesta no válida');
+    auditLog = data;
+    auditLogError = null;
+    auditLogUpdated = new Date().toLocaleTimeString();
+  } catch (err) {
+    auditLogError = String((err && err.message) || err);
+  } finally {
+    auditFetchInFlight = false;
+  }
+  renderAuditTable();
+}
+
+// "2026-12-04T09:52:21+01:00" -> fecha "04/12/2026" y hora "09:52:21" (hora de Central, sin convertir)
+function splitAuditTimestamp(ts) {
+  const raw = String(ts == null ? '' : ts).trim();
+  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}:\d{2}:\d{2})/);
+  if (m) return { date: `${m[3]}/${m[2]}/${m[1]}`, time: m[4], raw };
+  return { date: '', time: raw, raw };
+}
+
+function renderAuditTable() {
+  const auditBody = document.getElementById('auditTableBody');
+  const auditScroll = document.getElementById('auditTableScroll');
+  if (!auditBody) return;
+  const fromAuditApi = Array.isArray(auditLog);
+  const audits = fromAuditApi ? auditLog : (allAudits || []);
+
+  const info = document.getElementById('auditSourceInfo');
+  if (info) {
+    let text, color = 'var(--text-muted)';
+    if (fromAuditApi) {
+      text = `Últimos ${audits.length} eventos (Central conserva hasta 100) · actualizado ${auditLogUpdated}`;
+      if (auditLogError) { text += ` · ⚠️ última actualización fallida (${auditLogError})`; color = '#f59e0b'; }
+    } else if (auditLogError) {
+      text = `⚠️ /api/audit no disponible (${auditLogError}): se muestran los ${audits.length} eventos de /api/status`;
+      color = '#f59e0b';
+    } else {
+      text = `Cargando historial de auditoría… (${audits.length} eventos de /api/status)`;
+    }
+    info.textContent = text;
+    info.style.color = color;
+  }
+  const elAud = document.getElementById('statAudits');
+  if (elAud && fromAuditApi) elAud.innerText = audits.length;
+
+  const dash = '<span style="color: var(--text-muted);">—</span>';
+  const cell = v => (v === undefined || v === null || String(v).trim() === '') ? dash : escapeHtml(v);
+  if (audits.length === 0) {
+    renderKeepingScroll(auditScroll, `<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">Sin eventos de auditoría registrados</td></tr>`, 'top', auditBody);
+    return;
+  }
+  renderKeepingScroll(auditScroll, audits.slice().reverse().map(a => {
+    let actClass = "act-auth";
+    const act = String(a.action || '');
+    if (act.includes("FAIL") || act.includes("ALERT") || act.includes("LEAK") || act.includes("REJECT") || act.includes("ERROR")) actClass = "act-fail";
+    if (act.includes("REVOKE")) actClass = "act-revoke";
+    if (act.includes("WEATHER")) actClass = "act-weather";
+    const ts = splitAuditTimestamp(a.timestamp);
+    const when = ts.raw
+      ? `${ts.date ? `<span style="color: var(--text-muted);">${escapeHtml(ts.date)}</span><br>` : ''}<strong>${escapeHtml(ts.time)}</strong>`
+      : dash;
+    return `
         <tr>
-          <td class="font-mono" style="font-size: 0.8rem;">${escapeHtml(a.timestamp)}</td>
-          <td class="font-mono" style="font-size: 0.8rem;">${escapeHtml(a.source_ip)}</td>
-          <td><strong>${escapeHtml(a.entity)}</strong></td>
-          <td><span class="audit-action ${actClass}">${escapeHtml(a.action)}</span></td>
-          <td>${escapeHtml(a.description)} ${a.details ? `<small style="color: var(--text-muted); display: block; margin-top: 2px;">${escapeHtml(a.details)}</small>` : ''}</td>
+          <td class="font-mono" style="font-size: 0.8rem; white-space: nowrap;" title="${escapeHtml(ts.raw)}">${when}</td>
+          <td class="font-mono" style="font-size: 0.8rem;">${cell(a.source_ip)}</td>
+          <td><strong>${cell(a.entity)}</strong></td>
+          <td>${act ? `<span class="audit-action ${actClass}">${escapeHtml(act)}</span>` : dash}</td>
+          <td>${cell(a.description)} ${a.details ? `<small style="color: var(--text-muted); display: block; margin-top: 2px;">${escapeHtml(a.details)}</small>` : ''}</td>
         </tr>
       `;
-    }).join('');
-  }
+  }).join(''), 'top', auditBody);
 }
 
 // =========================================================================
@@ -2201,6 +2347,7 @@ async function fetchStatus() {
     renderWeatherPanel(allStations, currentWeatherAlerts, currentWeatherErrors, currentWeatherFeed, allAudits, allLogs);
     renderErrorsAndLogs(allStations, currentWeatherErrors, currentWeatherFeed, allLogs);
     renderAuditPanel(allStations, allAudits);
+    fetchAuditLog();      // solo consulta /api/audit si la pestaña de auditoría está abierta
   } catch (err) {
     apiDisconnected = true;
     const connEl = document.getElementById('connStatus');

@@ -62,7 +62,8 @@ Sistema distribuido de gestión, supervisión y seguridad del riego en parques y
   - Estados de las WS con los colores oficiales de la especificación (Verde = Disponible, Verde parpadeante = Regando, Rojo = Fuga, Naranja = Fuera de Servicio, Gris = Desconectada).
   - Estado de las claves de seguridad simétricas y botón para **"Restaurar / Revocar Claves"**.
   - Alertas climáticas de `WM_W` y temperatura actual por ciudad.
-  - Registro de auditoría en vivo.
+  - Registro de auditoría en vivo: la pestaña «Auditoría» muestra los últimos 100 eventos (`GET /api/audit`, consultado solo mientras la pestaña está abierta) con fecha, hora, IP de origen, entidad, acción y descripción.
+  - Los historiales se actualizan cada 1,5 s sin recargar la página y sin mover lo que se está leyendo: si se sube a eventos anteriores se conserva la posición; si se está al final (o arriba en las listas más recientes primero), los nuevos aparecen solos.
   - Histórico de transacciones de riego en SQLite.
 
 - **WM_WS_M (Monitor):**
@@ -83,40 +84,175 @@ Practica-1-SD/
 ├── WM_Central/
 │   ├── WM_Central.py           # Núcleo Central, servidor de sockets TLS y API_Central REST
 │   ├── dashboard.html          # Panel web integrado de respaldo
-│   └── certs/                  # Certificado TLS de Central (se genera al arrancar; la clave no se versiona)
+│   └── certs/                  # Certificado TLS de Central (se genera al arrancar; no se versiona)
 ├── WM_Registry/
 │   ├── WM_Registry.py          # API REST HTTPS de registro y credenciales
 │   └── certs/                  # Certificado X.509 y clave RSA-2048 (se generan al arrancar; no se versionan)
 ├── WM_W/
-│   ├── WM_W.py                 # Weather Control Office (OpenWeather + Simulación)
-│   └── ciudades.json           # Ubicaciones de las WS editables en caliente
-├── front/
-│   ├── package.json
-│   ├── server.js               # Servidor Web Node.js
-│   └── public/
-│       └── index.html          # Dashboard Web moderno y responsivo
+│   ├── WM_W.py                 # Weather Control Office (OpenWeather + simulación)
+│   ├── ciudades.json           # Ubicaciones de las WS editables en caliente
+│   └── ciudades_lab.json       # Ciudades del escenario del laboratorio (WS-01 Madrid, WS-02 Seville)
 ├── WM_WS/
-│   ├── WM_WS_M.py              # Monitor (HTTPS con Registry, sockets cifrados con Central)
-│   └── WM_WS_E.py              # Engine (actuador, sensor, telemetría Kafka)
+│   ├── WM_WS_M.py              # Monitor (HTTPS con Registry, TLS y canal cifrado con Central)
+│   └── WM_WS_E.py              # Engine (actuador, sensor, telemetría Kafka cifrada)
 ├── WM_FO/
 │   ├── WM_FO.py                # Operarios de campo
-│   └── operaciones.txt
+│   └── operaciones.txt         # Ejemplo de operaciones por lotes
+├── front/
+│   ├── package.json
+│   ├── server.js               # Servidor web Node.js (proxy de solo consulta/acciones hacia API_Central)
+│   └── public/
+│       └── index.html          # Dashboard web en tiempo real
+├── deploy/
+│   ├── lab.sh                  # Despliegue automatizado de los PCs del laboratorio (Docker)
+│   ├── lab.conf                # Configuración pública del laboratorio (IPs de AWS, huellas, WS, FO)
+│   └── lab_check.py            # Comprobaciones previas y descarga verificada de certificados
+├── prompts/                    # Prompts de IA utilizados
 ├── common.py                   # Protocolos de sockets, Kafka y utilidades
-├── wm_crypto.py                # Módulo criptográfico (clave simétrica, cifrado Fernet, mensajes Kafka, certificados)
-├── test_release2.py            # Suite de pruebas automatizadas de integración
-├── docker-compose.yml          # Despliegue completo de servicios Cloud
-├── Dockerfile
-└── requirements.txt
+├── wm_crypto.py                # Criptografía (clave simétrica, Fernet, mensajes Kafka, certificados)
+├── docker-compose.yml          # Parte Cloud completa (Kafka, Registry, Central/API_Central, Front)
+├── docker-compose.aws.yml      # Ajustes para AWS: Kafka en la instancia Broker-Kafka
+├── docker_run.sh               # Lanzamiento de cada componente en Docker (modo manual)
+├── run_demo.sh                 # Demostración local en una sola máquina
+├── Dockerfile                  # Imagen wm_app (todos los módulos Python)
+├── requirements.txt
+├── .env.example                # Plantilla de secretos del despliegue (.env no se versiona)
+├── test_*.py                   # Pruebas automatizadas (ver «Verificación y Pruebas»)
+├── Memoria_*.pdf / .docx       # Memorias de la práctica
+├── Nombres.txt                 # Autoras
+└── README.md
 ```
 
 ---
 
-## Guía de Despliegue (Distribución según Enunciado)
+## Distribución de los componentes
 
-El enunciado establece el siguiente esquema mixto de distribución:
+| Máquina | Componentes | Puertos de entrada |
+|---|---|---|
+| **AWS · WM-Central** (`56.228.35.30`) | WM_Registry, WM_Central + API_Central, SQLite (`data/central.db`, `data/registry.db`, `data/audit.log`) y Front | `5500` Registry HTTPS · `5000` Central TLS · `8080` API_Central · `3000` Front |
+| **AWS · Broker-Kafka** (`16.171.14.87`, privada `172.31.32.90`) | Kafka 3.8.0 (KRaft, un nodo) | `9092` listener EXTERNAL (PCs) · `19092` listener INTERNAL (Central, dentro de la VPC) |
+| **PC 1 del laboratorio** | WM_W (OpenWeather real) y operarios WM_FO (`FO-01`, `FO-02`) | ninguno |
+| **PC 2 del laboratorio** | Estaciones WM_WS_M + WM_WS_E (`WS-01`, `WS-02`) | ninguno (Monitor ↔ Engine solo por `127.0.0.1`) |
 
-### 1. Sistemas en Cloud (Railway / AWS Labs / Docker)
-Incluye `WM_Central`, `API_Central`, `BD SQLite`, `KAFKA`, `Front (Web)` y `WM_Registry`.
+Flujos: WM_W → API_Central (HTTP 8080, `X-Weather-Token`) · WM_FO y WM_WS_E ↔ Kafka (9092, mensajes de las WS cifrados) · WM_WS_M → Registry (HTTPS 5500) y → Central (TLS 5000) · navegador → Front (3000) → API_Central · Central ↔ Kafka (INTERNAL 19092).
+
+Todo se ejecuta con Docker, sin IDE. En AWS, con `docker compose`; en los PCs, con `deploy/lab.sh` (que usa `docker_run.sh` y la imagen `wm_app`).
+
+---
+
+## Despliegue de la parte Cloud en AWS
+
+La parte Cloud debe estar desplegada y en marcha **antes** de la corrección. Se usan dos instancias EC2:
+
+**Instancia Broker-Kafka.** Kafka ya desplegado (contenedor `kafka`, `restart: unless-stopped`, datos en `/home/ubuntu/kafka-data`). Configuración de *listeners*:
+
+| Listener | Dirección anunciada | Uso |
+|---|---|---|
+| `EXTERNAL://:9092` | `16.171.14.87:9092` | WM_FO y WM_WS_E desde los PCs (`KAFKA_BOOTSTRAP` en `deploy/lab.conf`) |
+| `INTERNAL://:19092` | `172.31.32.90:19092` | WM_Central desde la instancia WM-Central (IP privada de la VPC) |
+| `CONTROLLER://:9093` | — | Controlador KRaft interno |
+
+Comando equivalente para recrearlo (solo si hubiera que volver a crear el broker):
+```bash
+sudo docker run -d --name kafka --restart unless-stopped -p 9092:9092 -p 19092:19092 \
+  -v /home/ubuntu/kafka-data:/tmp/kafka-logs \
+  -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+  -e KAFKA_LISTENERS=EXTERNAL://:9092,INTERNAL://:19092,CONTROLLER://:9093 \
+  -e KAFKA_ADVERTISED_LISTENERS=EXTERNAL://16.171.14.87:9092,INTERNAL://172.31.32.90:19092 \
+  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=EXTERNAL:PLAINTEXT,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT \
+  -e KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_HEAP_OPTS="-Xms256m -Xmx256m" \
+  apache/kafka:3.8.0
+```
+
+**Instancia WM-Central.** Registry, Central/API_Central y Front con `docker-compose.yml` + `docker-compose.aws.yml` (este desactiva el Kafka local y conecta Central al listener INTERNAL del broker):
+```bash
+ssh -i <clave.pem> ubuntu@56.228.35.30
+git clone https://github.com/shh14-ua/Practica-1-SD.git WaterManagement-R2   # o: cd WaterManagement-R2 && git pull
+cd WaterManagement-R2
+
+# Secretos (solo la primera vez; .env no se versiona)
+cp .env.example .env && chmod 600 .env
+python3 -c "import secrets; print(secrets.token_urlsafe(24))"   # un valor para WM_ADMIN_TOKEN y otro para WM_WEATHER_TOKEN
+#   en .env: WM_ADMIN_TOKEN=..., WM_WEATHER_TOKEN=..., WM_CENTRAL_SAN=56.228.35.30, WM_REGISTRY_SAN=56.228.35.30
+#   (opcional) KAFKA_AWS_BOOTSTRAP=<IP_privada_broker>:19092 si el broker cambia de IP
+
+sudo docker compose -f docker-compose.yml -f docker-compose.aws.yml up -d --build
+sudo docker compose -f docker-compose.yml -f docker-compose.aws.yml ps
+```
+
+Operación en AWS (con `C="sudo docker compose -f docker-compose.yml -f docker-compose.aws.yml"`):
+
+| Orden | Efecto |
+|---|---|
+| `$C ps` / `$C logs -f central` | Estado de los servicios / log de Central |
+| `$C stop front` · `$C start front` | Caída y recuperación de un servicio (Front, API, Registry...) sin tocar el resto |
+| `$C restart central` | Reinicio de Central (los Monitores se reconectan solos) |
+| `sudo docker attach wm_central_r2` | Consola de Central (`k <WS>` revocar claves, `api off`/`api on`, `b`/`a`...). **Salir sin detenerla: Ctrl-P Ctrl-Q** |
+| `$C up -d --build` | Aplicar una nueva versión del código tras `git pull` (conserva `data/`) |
+
+- Central se llama `wm_central_r2` en AWS para no coincidir con el contenedor `wm_central` de la práctica 1 de la misma instancia.
+- `data/` (bases de datos SQLite, `audit.log` y certificados con sus claves privadas) persiste entre reinicios y actualizaciones; nunca se versiona.
+- Panel web: `http://56.228.35.30:3000/` · API: `http://56.228.35.30:8080/api/status`.
+- Security Groups: WM-Central debe admitir `3000`, `5000`, `5500` y `8080`; Broker-Kafka, `9092` (y `19092` solo desde la VPC).
+- **Certificados:** los generan Registry y Central en `data/certs/` con la IP pública en su SAN. Los PCs los descargan y solo los aceptan si su huella SHA-256 coincide con la de `deploy/lab.conf` (`CENTRAL_CERT_SHA256`, `REGISTRY_CERT_SHA256`). Si se regeneran (p. ej. cambia la IP), hay que actualizar esas huellas: `openssl x509 -in data/certs/central_cert.pem -outform der | sha256sum`.
+- La red de la UA (fuera de los laboratorios) bloquea la salida hacia los puertos `3000`, `5000`, `5500` y `9092` de cualquier servidor de Internet: las pruebas desde casa o desde la wifi de la UA pueden fallar aunque AWS funcione. En los PCs del laboratorio se usan estos puertos.
+
+---
+
+## Despliegue automatizado en los PCs del laboratorio (`deploy/lab.sh`)
+
+Con la parte Cloud ya en marcha en AWS, cada PC del laboratorio se prepara y arranca con dos comandos. Todo se ejecuta con Docker (reutiliza `docker_run.sh` y la imagen `wm_app`), sin IDE ni SSH. Requisitos: Docker y `git`; si el usuario no pertenece al grupo `docker`, anteponga `sudo` a los comandos.
+
+**Preparación (una vez por PC):**
+```bash
+git clone https://github.com/shh14-ua/Practica-1-SD.git && cd Practica-1-SD    # o, si ya existe: git pull
+
+./deploy/lab.sh setup pc1      # PC 1: construye wm_app y pide (sin mostrarlos) WM_WEATHER_TOKEN y la API key de OpenWeather
+./deploy/lab.sh setup pc2      # PC 2: construye wm_app y descarga y verifica los certificados públicos de AWS
+./deploy/lab.sh check pc1      # (o pc2) comprobación previa: certificados, Central TLS, Registry HTTPS, API_Central y Kafka
+```
+
+**Arranque:**
+```bash
+./deploy/lab.sh pc1 up         # PC 1: wm-w, fo01, fo02
+./deploy/lab.sh pc2 up         # PC 2: ws01-m, ws01-e, ws02-m, ws02-e (cada Engine tras autenticarse su Monitor)
+```
+Para lanzarlos uno a uno delante del profesor: `./deploy/lab.sh pc2 start ws01-m`, `./deploy/lab.sh pc2 start ws01-e`...
+
+**Menús de los componentes:** `./deploy/lab.sh attach <componente>` (p. ej. `attach fo01`, `attach ws01-m`, `attach wm-w`). El menú aparece automáticamente al conectarse; **para salir sin detener el componente: Ctrl-P Ctrl-Q**. `./deploy/lab.sh pc1 terminals` abre un terminal por componente (si hay `gnome-terminal`).
+
+| Orden | Efecto |
+|---|---|
+| `./deploy/lab.sh pc1\|pc2 status` | Estado de los componentes del PC |
+| `./deploy/lab.sh pc2 start ws01-m` | Arranca un componente concreto (si ya está en marcha no hace nada) |
+| `./deploy/lab.sh pc2 stop ws01-e` | **Caída** de un componente (pruebas de resiliencia); el resto sigue funcionando |
+| `./deploy/lab.sh pc2 start ws01-e` | **Recuperación**: reanuda el mismo contenedor con sus datos (credencial, estado del Engine) |
+| `./deploy/lab.sh pc2 restart [componente]` | Reinicia uno o todos los componentes del PC |
+| `./deploy/lab.sh pc1\|pc2 up` | Tras reiniciar el PC (o si algo se detuvo): comprueba y arranca lo que falte |
+| `./deploy/lab.sh pc2 down` | Detiene y elimina los contenedores (conserva `data/`) |
+| `./deploy/lab.sh setup pc2 --replace-certs` | Sustituye los certificados guardados (solo si los nuevos están autorizados; guarda copia `.bak`) |
+
+Componentes: PC 1 → `wm-w`, `fo01`, `fo02`; PC 2 → `ws01-m`, `ws01-e`, `ws02-m`, `ws02-e`.
+
+- **Configuración** (`deploy/lab.conf`, sin secretos): IPs y puertos de AWS, huellas SHA-256 autorizadas de los certificados, estaciones (ID, ubicación, puerto local), operarios y fichero de ciudades de WM_W (`WM_W/ciudades_lab.json`). Para cambios locales cree `deploy/lab.local.conf` (no versionado) con solo las variables a sustituir; así un `git pull` nunca pisa la configuración local (el script avisa si `lab.conf` tiene cambios sin versionar).
+- **Más instancias** (escalabilidad): añada la WS en `deploy/lab.local.conf` del PC 2, p. ej. `WS_IDS=(WS-01 WS-02 WS-03)`, `WS_PORTS=(6001 6002 6003)`, `WS_LOCS=("Madrid Centro" "Sevilla Sur" "Alicante Norte")`, y arránquela con `./deploy/lab.sh pc2 start ws03-m ws03-e`; añada su ciudad en el fichero de ciudades de WM_W (PC 1), que se aplica sin reiniciar. Igual con operarios: `FO_IDS=(FO-01 FO-02 FO-03)` y `./deploy/lab.sh pc1 start fo03`. También se pueden lanzar instancias a mano con `./docker_run.sh` (sección siguiente).
+- **Certificados**: `setup pc2` obtiene `central_cert.pem` y `registry_cert.pem` del propio servicio TLS (Central :5000, Registry :5500) y **solo los guarda si su huella SHA-256 coincide con la autorizada** en `lab.conf` y su SAN incluye la IP de AWS (fijación de certificado). No se desactiva ninguna validación TLS. Si ya existe un certificado distinto no se sustituye sin `--replace-certs`.
+- **Secretos** (solo PC 1): se piden sin mostrarlos (`read -s`) y se guardan en `.env` y `WM_W/api_key.txt` con permisos 600 (no versionados). Si ya existen no se vuelven a pedir; un `.env` existente sin el token no se modifica sin confirmación. También se pueden pasar por entorno (`WM_WEATHER_TOKEN`, `OPENWEATHER_API_KEY`). `WM_WEATHER_TOKEN` debe ser el mismo que el `.env` de AWS.
+- **Comprobación previa** (`check`, automática en `up`): certificados autorizados, TLS de Central validado, Registry por HTTPS validado, `GET /api/status` de API_Central y metadatos reales de Kafka (el broker debe anunciar `KAFKA_BOOTSTRAP`). Si algo falla no se arranca nada.
+- **Sin duplicados**: cada componente tiene un contenedor con nombre fijo (`wm_wm_w`, `wm_fo01`, `wm_ws01_m`, `wm_ws01_e`...). `up`/`start` no hace nada si ya está en marcha, lo reanuda (`docker start`) si está detenido y solo lo crea si no existe.
+- **Persistencia**: `data/certs`, `data/credentials` (credenciales de las WS) y `data/engine_state` sobreviven a `stop`, `down` y reinicios; `down` elimina los contenedores pero nunca `data/`. Los contenedores del laboratorio no se relanzan solos tras reiniciar el PC: ejecute `./deploy/lab.sh pc1|pc2 up`.
+- `docker attach` no repite la salida anterior, así que `lab.sh attach` envía al componente la señal `SIGWINCH` tras conectarse y este vuelve a mostrar su menú (y su prompt); si usa `docker attach` directamente, puede pulsar Intro o ejecutar `docker kill --signal=WINCH <contenedor>` para verlo.
+
+---
+
+## Despliegue manual y referencia de cada componente
+
+Las secciones anteriores describen el despliegue real (AWS + `deploy/lab.sh`). Esta sección documenta cada componente por separado: sirve para un despliegue local en una sola máquina (`docker compose up -d --build`, con Kafka incluido) y para lanzar instancias adicionales a mano.
+
+### 1. Parte Cloud (Kafka, WM_Registry, WM_Central, API_Central, SQLite y Front)
 
 **Paso 1.0 — Secretos del despliegue (obligatorio):**
 Los tokens de API_Central no tienen valores por defecto. Cree un fichero `.env` (no versionado) a partir de la plantilla y rellene cada valor con uno aleatorio propio:
@@ -214,10 +350,11 @@ El panel de control queda disponible en el navegador en `http://localhost:3000/`
 WM_WEATHER_TOKEN=<secreto compartido con Central> python WM_W/WM_W.py http://<IP_CENTRAL>:8080
 ```
 - Realiza consultas cada 4 segundos a OpenWeather y en cada ciclo envía a Central el estado climático actual de cada WS (`PUT /api/weather/{ws}`), aunque no cambie: así Central recupera las alertas si se reinicia. Al volver el clima favorable cancela la alerta (`DELETE /api/weather/{ws}/alert`).
-- Sin `WM_WEATHER_TOKEN` no arranca. Como el secreto viaja en una cabecera, en el despliegue use una URL `https://` de API_Central cuando esté disponible (p. ej. la que proporciona Railway).
+- Sin `WM_WEATHER_TOKEN` no arranca. El secreto viaja en una cabecera: si API_Central se publica con HTTPS, use su URL `https://`.
 - Clave de OpenWeather: variable `OPENWEATHER_API_KEY`, opción `--key`, fichero `WM_W/api_key.txt` (o `--key-file`; no versionado ni copiado a la imagen Docker: `docker_run.sh weather` monta `WM_W/` como volumen) o comando `k` del menú (no se guarda ni aparece en los logs).
 - Ciudades: comando `c <WS> <ciudad>` del menú o edición del fichero de ciudades (`--cities`, por defecto `WM_W/ciudades.json`); los cambios del fichero se aplican en el siguiente ciclo sin reiniciar (si el fichero no es válido se mantiene la configuración anterior). Simulación: `f <WS> [temp]` (helada), `r <WS>` (lluvia), `ok <WS> [temp]` (clima favorable).
-- En cada ciclo hace una única consulta concurrente por ciudad distinta (las WS de la misma ciudad comparten el resultado), con un límite de espera de 3 s por consulta: una ciudad lenta no retrasa a las demás.
+- En cada ciclo hace una única consulta concurrente por ciudad distinta (las WS de la misma ciudad comparten el resultado), con un límite de espera de 3 s por consulta: una ciudad lenta no retrasa a las demás. Todo el ciclo cabe en los 4 s: nunca se lanza una consulta o notificación encima de otra que siga en curso para la misma ciudad o WS, una respuesta de OpenWeather llegada fuera de su ciclo cuenta como «sin respuesta a tiempo» y las notificaciones a API_Central se informan en el orden real. Un fallo de conexión inmediato se reintenta una vez si queda tiempo en el ciclo; si persiste, se muestra en ese mismo ciclo.
+- Mientras OpenWeather no responde, WM_W repite en cada ciclo el aviso a Central (sin duplicar eventos): Central sabe así que WM_W sigue activo y muestra el fallo de OpenWeather, no «WM_W no disponible».
 - Si OpenWeather no da un dato válido (clave no válida, ciudad inexistente, límite superado `429`, sin red o respuesta no válida) **no se inventan datos ni se cancelan alertas**: no se envía nada para esa WS y Central conserva el último estado real. Cada fallo se registra una vez, al producirse, y su recuperación al volver a responder.
 - Límites del plan gratuito de OpenWeather: 60 llamadas por minuto y 1.000.000 al mes. Con una consulta por ciudad distinta cada 4 s se hacen 15 llamadas por minuto por ciudad, así que con más de 4 ciudades distintas a la vez se supera el límite por minuto y OpenWeather responderá `429` en parte de las consultas (se registra y no se inventan resultados). Varias WS pueden compartir ciudad sin coste adicional. Al cargar o cambiar las ciudades, WM_W calcula las consultas por minuto y por día y **avisa si se supera el límite** (configurable con `OPENWEATHER_MAX_CALLS_PER_MIN`); la frecuencia de 4 s no se modifica. Para el ensayo con dos estaciones basta, por ejemplo, `{"WS-01": "Madrid", "WS-02": "Seville"}` (30 consultas/min). Con 2 ciudades en uso continuo se superaría el límite mensual en unos 23 días: no deje WM_W en marcha indefinidamente.
 - Al quitar o sustituir una ciudad (fichero o comando `c`), WM_W retira en Central el aviso de error de OpenWeather de la ciudad que ya no consulta (`WEATHER_ERROR_CLEARED`); al arrancar hace lo mismo con los avisos que Central conserve de una ejecución anterior. Nunca se retiran errores de ciudades configuradas ni alertas vigentes: una alerta solo se cancela con un dato válido de clima favorable.
@@ -286,41 +423,6 @@ python WM_WS/WM_WS_E.py <IP_KAFKA>:9092 localhost:6001
 
 ---
 
-## Despliegue automatizado en los PCs del laboratorio (`deploy/lab.sh`)
-
-Con la parte Cloud ya desplegada en AWS, cada PC del laboratorio se prepara y arranca con uno o dos comandos. Todo se ejecuta con Docker (reutiliza `docker_run.sh` y la imagen `wm_app`), sin IDE ni SSH.
-
-```bash
-git clone https://github.com/shh14-ua/Practica-1-SD.git && cd Practica-1-SD    # o, si ya existe: git pull
-
-# PC 1 (WM_W + operarios FO-01 y FO-02)
-./deploy/lab.sh setup pc1      # 1ª vez: pide el WM_WEATHER_TOKEN (el de AWS) y la API key de OpenWeather
-./deploy/lab.sh pc1 up
-
-# PC 2 (estaciones WS-01 y WS-02: Monitor + Engine)
-./deploy/lab.sh setup pc2      # 1ª vez: descarga y verifica los certificados públicos de AWS
-./deploy/lab.sh pc2 up
-```
-
-- **Configuración** (`deploy/lab.conf`, sin secretos): IPs y puertos de AWS, huellas SHA-256 autorizadas de los certificados, estaciones (ID, ubicación, puerto local) y operarios. Para cambios locales cree `deploy/lab.local.conf` (no versionado) con solo las variables a sustituir; así un `git pull` nunca pisa la configuración local (el script avisa si `lab.conf` tiene cambios sin versionar).
-- **Certificados**: `setup pc2` obtiene `central_cert.pem` y `registry_cert.pem` del propio servicio TLS (Central :5000, Registry :5500) y **solo los guarda si su huella SHA-256 coincide con la autorizada** en `lab.conf` y su SAN incluye la IP de AWS (fijación de certificado). No se desactiva ninguna validación TLS. Si ya existe un certificado distinto no se sustituye (con `--replace-certs` se sustituye guardando copia `.bak`, y solo si el nuevo está autorizado). Si la IP de AWS cambia y se regeneran los certificados, hay que actualizar las huellas en `lab.conf`.
-- **Secretos** (solo PC 1): se piden sin mostrarlos (`read -s`) y se guardan en `.env` y `WM_W/api_key.txt` con permisos 600 (no versionados). Si ya existen no se vuelven a pedir; un `.env` existente sin el token no se modifica sin confirmación. También se pueden pasar por entorno (`WM_WEATHER_TOKEN`, `OPENWEATHER_API_KEY`).
-- **Comprobación previa** (`./deploy/lab.sh check pc1|pc2`, automática en `up`): certificados autorizados, TLS de Central validado, Registry por HTTPS validado, `GET /api/status` de API_Central y metadatos reales de Kafka (el broker debe anunciar `KAFKA_BOOTSTRAP`). Si algo falla no se arranca nada.
-- **Sin duplicados**: cada componente tiene un contenedor con nombre fijo (`wm_wm_w`, `wm_fo01`, `wm_ws01_m`, `wm_ws01_e`...). `up`/`start` no hace nada si ya está en marcha, lo reanuda (`docker start`) si está detenido y solo lo crea si no existe. En el PC 2 el Engine se arranca cuando su Monitor ya está autenticado.
-- **Persistencia**: `data/certs`, `data/credentials` (credenciales de las WS) y `data/engine_state` sobreviven a `stop`, `down` y reinicios; `down` elimina los contenedores pero nunca `data/`.
-
-| Orden | Efecto |
-|---|---|
-| `./deploy/lab.sh pc2 status` | Estado de los componentes del PC |
-| `./deploy/lab.sh pc2 start ws01-m` | Arranca un componente concreto (útil para lanzarlos uno a uno delante del profesor) |
-| `./deploy/lab.sh pc2 stop ws01-e` / `start ws01-e` | Caída y recuperación de un componente (pruebas de resiliencia) |
-| `./deploy/lab.sh pc2 restart` | Reinicia todos los componentes del PC |
-| `./deploy/lab.sh attach ws01-m` | Menú del componente (`x`, `k`, `s`...). **Salir sin detenerlo: Ctrl-P Ctrl-Q** |
-| `./deploy/lab.sh pc1 terminals` | Abre un terminal con el menú de cada componente (si hay `gnome-terminal`) |
-| `./deploy/lab.sh pc2 down` | Detiene y elimina los contenedores (conserva `data/`) |
-
-Componentes: PC 1 → `wm-w`, `fo01`, `fo02`; PC 2 → `ws01-m`, `ws01-e`, `ws02-m`, `ws02-e`. Si el usuario del laboratorio no pertenece al grupo `docker`, ejecute los comandos con `sudo`. Cada componente sigue pudiéndose lanzar a mano con `./docker_run.sh` como antes.
-
 ## Verificación y Pruebas Automatizadas
 
 Pruebas de API_Central, WM_W y el Front (HTTP, Registry HTTPS y Node.js reales; Kafka simulado):
@@ -338,10 +440,16 @@ Las pruebas del canal TLS entre Central y los Monitores están en `test_tls_cent
 python test_tls_central.py
 python test_credential_recovery.py   # tokens caducados, REVOKED/INVALID/REGISTRY_UNAVAILABLE, reinicio del Monitor y BAD_KEY
 python test_phase3_fixes.py          # canal cifrado en fallo, auditoría limitada, consumo por tiempo real y API_Central independiente
-python test_weather_fixes.py         # errores de ciudades retiradas, límite de consultas, caída de WM_W y mensajes
+python test_weather_fixes.py         # ciudades retiradas, límite de consultas, caída de WM_W, mensajes y fallos intermitentes
+python test_revocation.py            # revocación de claves y recuperación de la estación
+python test_kafka_encryption.py      # canal Kafka cifrado Central <-> Engine
+python test_watering_flow.py         # flujo completo de riego, re-autenticación y resiliencia
+python test_transaction_duplicates.py
+python test_block3_fixes.py
+python test_menu_redraw.py           # menús interactivos: redibujado al conectarse con docker attach
 ```
 
-El proyecto incluye una suite de pruebas completa en `test_release2.py`:
+El proyecto incluye una suite de pruebas de integración en `test_release2.py`, que necesita un Kafka real en `localhost:9092` (p. ej. `docker compose up -d kafka`; usa los puertos 5010, 8090 y 5520):
 
 ```bash
 python test_release2.py

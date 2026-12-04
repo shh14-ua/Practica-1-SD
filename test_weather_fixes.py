@@ -9,7 +9,11 @@ OpenWeather simulado (servidor local); WM_W, API_Central (HTTP) y SQLite reales;
   3. Caída de WM_W: aviso único en Central/API tras el umbral, sin tocar estaciones ni alertas, y
      retirada del aviso al volver a recibir datos.
   4. Mensajes: texto de la guía para fallos de conexión; detalle para errores identificables.
+  5. Fallos intermitentes (laboratorio): sin peticiones solapadas ni avisos tardíos desordenados,
+     ciclo dentro de los 4 s, Central no confunde "OpenWeather caído" con "WM_W caído" y un fallo
+     de OpenWeather no altera estaciones, alertas ni riegos; los fallos reales se siguen mostrando.
 """
+import threading
 
 import json
 import os
@@ -171,6 +175,162 @@ class WeatherFeedTests(Base):
         except Exception:
             pass
         self.assertEqual(self.feed()["status"], "SIN_CONTACTO")
+
+
+class IntermittentFailureTests(Base):
+    def slow_central(self, w, delay_first_put=0.0, fail_first_put=False, delay_all=0.0):
+        """Envuelve las peticiones a API_Central: retardo y fallo opcional del primer PUT."""
+        orig, st = w._central_request, {"n_put": 0, "inflight": 0, "max": 0}
+        lk = threading.Lock()
+
+        def wrapped(method, path, payload=None):
+            with lk:
+                st["inflight"] += 1
+                st["max"] = max(st["max"], st["inflight"])
+                first = method == "PUT" and st["n_put"] == 0
+                if method == "PUT":
+                    st["n_put"] += 1
+            try:
+                time.sleep(delay_all)
+                if first and delay_first_put:
+                    time.sleep(delay_first_put)
+                    if fail_first_put:
+                        return 0
+                return orig(method, path, payload)
+            finally:
+                with lk:
+                    st["inflight"] -= 1
+        w._central_request = wrapped
+        return st
+
+    def test_12_slow_put_not_overlapped_and_no_late_false_warning(self):
+        self.ready("WS-01")
+        FakeOpenWeather.responses = {"Madrid": (200, ow_body(12), 0)}
+        w = self.wco({"WS-01": "Madrid"}, interval=1.0)
+        st = self.slow_central(w, delay_first_put=2.5, fail_first_put=True)
+        for _ in range(5):
+            t = time.monotonic()
+            w.run_cycle()
+            time.sleep(max(0.0, 1.0 - (time.monotonic() - t)))
+        time.sleep(0.5)
+        self.assertEqual(st["max"], 1, "nunca dos notificaciones simultáneas de la misma WS")
+        seq = [m for m in self.logs if "API_Central" in m and "WS-01" in m]
+        self.assertEqual(len(seq), 2, seq)
+        self.assertIn("no accesible", seq[0], "el fallo real se muestra")
+        self.assertIn("correcta", seq[-1], "el último aviso refleja el último resultado")
+
+    def test_13_cycle_fits_interval_with_slow_services(self):
+        self.ready("WS-01")
+        FakeOpenWeather.responses = {"Madrid": (200, ow_body(12), 0.7)}
+        w = self.wco({"WS-01": "Madrid"}, interval=1.5)
+        self.slow_central(w, delay_all=0.9)
+        t = time.monotonic()
+        w.run_cycle()
+        self.assertLessEqual(time.monotonic() - t, 1.5, "el ciclo no supera el intervalo")
+        FakeOpenWeather.responses = {"Madrid": (200, ow_body(12), 5)}   # OpenWeather colgado
+        t = time.monotonic()
+        w.run_cycle()
+        self.assertLessEqual(time.monotonic() - t, 1.5)
+
+    def test_14_hung_openweather_not_queried_again_on_top(self):
+        FakeOpenWeather.responses = {"Madrid": (200, ow_body(12), 3.0)}
+        w = self.wco({"WS-01": "Madrid"}, interval=1.0)
+        w.ow_timeout = 5.0
+        FakeOpenWeather.requests.clear()
+        for _ in range(3):
+            w.run_cycle()
+        self.assertEqual(FakeOpenWeather.requests.count("Madrid"), 1, "sin consultas solapadas")
+        self.assertTrue(any("no respondió a tiempo" in m for m in self.logs), "el retraso real se muestra")
+
+    def test_14b_slow_but_steady_openweather_does_not_flap(self):
+        """OpenWeather responde siempre, pero algo después del límite del ciclo: es un fallo
+        continuo (un único aviso), no una sucesión de errores y recuperaciones."""
+        # Responde a los 0,8 s: después de empezar el ciclo siguiente (0,6 s) y dentro de su espera
+        FakeOpenWeather.responses = {"Madrid": (200, ow_body(12), 0.8)}
+        w = self.wco({"WS-01": "Madrid"}, interval=0.6)     # ciclo: espera máxima de 0,35 s
+        w.ow_timeout = 2.0                                  # sin corte del socket antes de la respuesta
+        for _ in range(8):
+            t = time.monotonic()
+            w.run_cycle()
+            time.sleep(max(0.0, 0.6 - (time.monotonic() - t)))
+        self.assertEqual(sum("Imposible acceder al clima" in m for m in self.logs), 1, self.logs)
+        self.assertEqual(sum("vuelve a responder" in m for m in self.logs), 0, self.logs)
+        self.assertEqual(len(self.audits("WEATHER_ERROR")), 1)
+
+    def test_15_openweather_outage_is_not_reported_as_wm_w_down(self):
+        self.ready("WS-01")
+        FakeOpenWeather.responses = {"Madrid": (200, ow_body(12), 0)}
+        w = self.wco({"WS-01": "Madrid"}, interval=0.5)
+        w.run_cycle()
+        FakeOpenWeather.responses = {"Madrid": (503, {"cod": 503}, 0)}
+        with patch.object(WM_Central.WMCentral, "WEATHER_FEED_STALE_SECONDS", 0.6):
+            for _ in range(6):
+                w.run_cycle()
+                self.central.check_weather_feed()
+                time.sleep(0.2)
+            self.assertEqual(self.feed()["status"], "OK")
+        self.assertEqual(self.audits("WEATHER_FEED_LOST"), [])
+        self.assertIn("madrid", self.errors(), "el fallo de OpenWeather sigue publicado")
+        self.assertEqual(len(self.audits("WEATHER_ERROR")), 1, "el aviso repetido no se duplica")
+        self.assertEqual(sum("Imposible acceder al clima" in m for m in self.logs), 1)
+        FakeOpenWeather.responses = {"Madrid": (200, ow_body(12), 0)}
+        w.interval = 4.0        # ciclo completo: la retirada del aviso termina dentro del ciclo
+        w.run_cycle()
+        self.assertNotIn("madrid", self.errors())
+        self.assertEqual(len(self.audits("WEATHER_RESTORED")), 1)
+
+    def test_16_openweather_failure_keeps_station_alert_and_watering(self):
+        self.ready("WS-02")
+        FakeOpenWeather.responses = {"Oslo": (200, ow_body(-4, "Snow"), 0)}
+        w = self.wco({"WS-02": "Oslo"})
+        w.run_cycle()
+        alert_before = dict(self.central.weather_alerts["WS-02"])
+        weather_before = dict(self.central.weather_status["WS-02"])
+        status_before = self.central.stations["WS-02"]["status"]
+        FakeOpenWeather.responses = {"Oslo": (200, ow_body(15), 5)}   # sin respuesta a tiempo
+        for _ in range(2):
+            w.run_cycle()
+        self.assertEqual(self.central.weather_alerts["WS-02"], alert_before)
+        self.assertEqual(self.central.weather_status["WS-02"], weather_before)
+        self.assertEqual(self.central.stations["WS-02"]["status"], status_before)
+        # Un riego en estación sin alerta no se ve afectado por el fallo de OpenWeather
+        self.ready("WS-03")
+        FakeOpenWeather.responses = {"Madrid": (200, ow_body(15), 0)}
+        w2 = self.wco({"WS-03": "Madrid"})
+        w2.run_cycle()
+        FakeOpenWeather.responses = {"Madrid": (503, {"cod": 503}, 0)}
+        w2.run_cycle()
+        with self.central.lock:
+            self.central.station_keys["WS-03"] = "k"
+        with patch.object(WM_Central, "seal_kafka_message", lambda *a, **k: {"ws": "WS-03", "enc": "x"}):
+            ok, msg = self.central.request_watering("FO-01", "WS-03", 5)
+        self.assertTrue(ok, msg)
+        with self.central.lock:     # sin Engine real: se retira la solicitud para que su temporizador
+            self.central.stations["WS-03"]["pending_start"] = False   # de 10 s no actúe tras la prueba
+
+    def test_17_connection_failing_instantly_is_retried_once(self):
+        w = self.wco({"WS-01": "Madrid"})
+        calls = []
+
+        def flaky(city):
+            calls.append(city)
+            return (None, "SIN_RED") if len(calls) == 1 else ({"ok": 1}, None)
+        w.fetch_openweather = flaky
+        self.assertEqual(w._fetch_until("Madrid", time.monotonic() + 3), ({"ok": 1}, None))
+        calls.clear()
+        w.fetch_openweather = lambda city: (calls.append(city), (None, "SIN_RED"))[1]
+        self.assertEqual(w._fetch_until("Madrid", time.monotonic() + 3), (None, "SIN_RED"),
+                         "un fallo persistente se sigue informando")
+        self.assertEqual(len(calls), 2)
+
+    def test_18_restart_clears_error_of_configured_city_when_data_returns(self):
+        self.central.handle_weather_error("Madrid", "TIMEOUT", "sin respuesta")
+        FakeOpenWeather.responses = {"Madrid": (200, ow_body(12), 0)}
+        w = self.wco({"WS-01": "Madrid"})
+        w.clear_errors_of_unconfigured_cities()
+        self.assertIn("madrid", self.errors(), "una ciudad configurada no se limpia sin dato válido")
+        w.run_cycle()
+        self.assertNotIn("madrid", self.errors())
 
 
 class MessageTests(unittest.TestCase):

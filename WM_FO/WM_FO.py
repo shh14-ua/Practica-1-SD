@@ -26,6 +26,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from common import (
+    install_menu_redraw,
     TOPIC_REQUESTS, TOPIC_REPLIES, TOPIC_STATUS,
     make_producer, send_kafka, make_consumer, parse_addr,
     COLOR_BOLD, COLOR_RESET, format_status
@@ -252,6 +253,9 @@ class FieldOperator:
             f"  {COLOR_BOLD}q{COLOR_RESET}             -> Salir\n"
         )
         print(help_text, flush=True)
+        # Al conectarse con 'docker attach' (deploy/lab.sh attach) se recibe SIGWINCH: se vuelve a mostrar el
+        # menú con el prompt, sin tener que pulsar Enter (attach no repite la salida anterior)
+        install_menu_redraw(lambda: help_text + f"\n{self.op_id}> ")
 
         while self.running:
             try:

@@ -30,6 +30,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from common import (
+    install_menu_redraw,
     client_handshake, serve_one_socket, parse_addr,
     TOPIC_COMMANDS, TOPIC_EVENTS,
     make_producer, send_kafka, make_consumer,
@@ -720,6 +721,8 @@ class WSEngine:
             f"  {COLOR_BOLD}q{COLOR_RESET} -> Salir\n"
         )
         print(menu_text, flush=True)
+        # Al conectarse con 'docker attach' (deploy/lab.sh attach) se recibe SIGWINCH: se vuelve a mostrar el menú
+        install_menu_redraw(lambda: menu_text + "\n")
 
         while self.running:
             try:

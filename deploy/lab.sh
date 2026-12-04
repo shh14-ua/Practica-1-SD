@@ -352,7 +352,10 @@ cmd_attach() {
   need_docker attach "$comp"
   name="$(container_of "$comp")"
   [ "$(state_of "$comp")" = "running" ] || die "$comp no está en marcha (./deploy/lab.sh $(pc_of "$comp") start $comp)"
-  say "Conectado a $comp ($name). Pulse Intro para ver el menú. Salir SIN detenerlo: Ctrl-P Ctrl-Q"
+  say "Conectado a $comp ($name). Salir SIN detenerlo: Ctrl-P Ctrl-Q"
+  # 'docker attach' no repite la salida anterior: tras conectarse se envía SIGWINCH al componente, que
+  # vuelve a mostrar su menú (y su prompt) sin tener que pulsar Enter. SIGWINCH no detiene ningún proceso.
+  ( sleep 0.7; docker kill --signal=WINCH "$name" >/dev/null 2>&1 || true ) &
   exec docker attach --sig-proxy=false "$name"
 }
 

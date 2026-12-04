@@ -49,6 +49,11 @@ class WeatherControlOffice:
         self.openweather_url = os.getenv("OPENWEATHER_URL", DEFAULT_OPENWEATHER_URL).strip() or DEFAULT_OPENWEATHER_URL
         self.ow_timeout = 3.0              # espera máxima por consulta (dentro del ciclo de 4 s)
         self.ow_errors: Dict[str, str] = {}  # último fallo de OpenWeather por ciudad
+        # Estado del aviso de OpenWeather que Central ha CONFIRMADO por ciudad ("" = sin aviso)
+        self._ow_central_state: Dict[str, str] = {}
+        # Petición en curso por recurso ("ow:<ciudad>", "err:<ciudad>", "ws:<WS>"): nunca se lanza
+        # otra encima de una que no ha terminado (sin solapes, sin respuestas tardías desordenadas)
+        self._inflight: Dict[str, Any] = {}
         self._cities_mtime: Optional[float] = None
         self.interval = interval
         self.running = True
@@ -198,9 +203,12 @@ class WeatherControlOffice:
         WM_W tenía registradas y las que Central conserve de una ejecución anterior de WM_W."""
         configured = self._configured_city_keys()
         # Nombre de ciudad tal como lo publica Central (con sus mayúsculas) o la clave local
-        stale = {c.strip().lower(): c for c in self._central_error_cities()
-                 if c.strip().lower() not in configured}
+        central_errors = self._central_error_cities()
+        stale = {c.strip().lower(): c for c in central_errors if c.strip().lower() not in configured}
         with self.lock:
+            for c in central_errors:        # de una ejecución anterior: se retirarán con el primer dato válido
+                if c.strip().lower() in configured:
+                    self._ow_central_state.setdefault(c.strip().lower(), "PREVIO")
             for k in [k for k in self.ow_errors if k not in configured]:
                 self.ow_errors.pop(k, None)
                 stale.setdefault(k, k)
@@ -368,8 +376,9 @@ class WeatherControlOffice:
                 pass
         return ""
 
-    def _report_openweather(self, city: str, error: Optional[str]):
-        """Avisa de los fallos de OpenWeather por ciudad solo cuando cambian (sin saturar el log)."""
+    def _report_openweather(self, city: str, error: Optional[str]) -> bool:
+        """Muestra los fallos de OpenWeather por ciudad en el log solo cuando cambian (sin saturarlo).
+        Devuelve True si hay que comunicar el estado a Central (ver _sync_weather_error)."""
         key = city.strip().lower()
         with self.lock:
             previous = self.ow_errors.get(key)
@@ -377,13 +386,28 @@ class WeatherControlOffice:
                 self.ow_errors[key] = error
             else:
                 self.ow_errors.pop(key, None)
+            confirmed = self._ow_central_state.get(key)
         if error and error != previous:
             text = self.OW_ERROR_TEXT.get(error, f"error de OpenWeather ({error})")
             self.log(f"{self.weather_error_message(city, error, text)} Central conserva el último estado conocido.")
-            self._central_request("POST", "/api/weather/error", {"city": city, "error": error, "detail": text})
         elif not error and previous:
             self.log(f"OpenWeather vuelve a responder para '{city}'.")
-            self._central_request("POST", "/api/weather/error", {"city": city, "error": "", "detail": ""})
+        # Mientras dure el fallo se repite en cada ciclo (Central no duplica el aviso y así sabe que
+        # WM_W sigue activo); la recuperación se repite hasta que Central la confirma.
+        return bool(error) or bool(confirmed)
+
+    def _sync_weather_error(self, city: str, error: Optional[str]):
+        """Comunica a Central el aviso (o su retirada) de OpenWeather de una ciudad."""
+        key = city.strip().lower()
+        text = self.OW_ERROR_TEXT.get(error, f"error de OpenWeather ({error})") if error else ""
+        if error:       # aunque no llegue la respuesta, Central puede haberlo registrado: se retirará
+            with self.lock:
+                self._ow_central_state[key] = error
+        code = self._central_request("POST", "/api/weather/error",
+                                     {"city": city, "error": error or "", "detail": text})
+        if not error and code in (200, 201, 204):
+            with self.lock:
+                self._ow_central_state.pop(key, None)
 
     # --------------------------------------------------------------------------
     # NOTIFICACIÓN A CENTRAL VÍA API_CENTRAL
@@ -395,13 +419,21 @@ class WeatherControlOffice:
             f"{self.central_api_url}{path}", data=data, method=method,
             headers={"Content-Type": "application/json", "X-Weather-Token": self.weather_token}
         )
-        try:
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
-                return resp.status
-        except urllib.error.HTTPError as he:
-            return he.code
-        except Exception:
-            return 0
+        for attempt in (1, 2):
+            started = time.monotonic()
+            try:
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    return resp.status
+            except urllib.error.HTTPError as he:
+                return he.code
+            except Exception:
+                # Un único reintento inmediato si la conexión falló en el acto (p. ej. conexión
+                # reiniciada): si Central sigue sin responder se informa igualmente del fallo
+                if attempt == 2 or time.monotonic() - started > self.CENTRAL_RETRY_IF_FAILED_WITHIN:
+                    return 0
+        return 0
+
+    CENTRAL_RETRY_IF_FAILED_WITHIN = 1.0   # s
 
     def _report_delivery(self, ws_id: str, code: int):
         """Informa del estado de entrega de cada WS solo cuando cambia (sin repetir el aviso cada 4 s)."""
@@ -470,9 +502,35 @@ class WeatherControlOffice:
         # tras reiniciarse; las notificaciones repetidas no generan eventos duplicados
         self.notify_central(weather)
 
+    CYCLE_MARGIN = 0.25    # s que se reservan al final de cada ciclo de 4 s
+
+    def _submit_once(self, pool, key: str, fn, *args):
+        """Lanza fn salvo que la petición anterior del mismo recurso siga en curso (devuelve esa)."""
+        with self.lock:
+            prev = self._inflight.get(key)
+            if prev is not None and not prev.done():
+                return prev
+            fut = self._inflight[key] = pool.submit(fn, *args)
+            return fut
+
+    def _fetch_until(self, city: str, deadline: float) -> tuple:
+        """Consulta OpenWeather con un reintento si el fallo de conexión fue inmediato y queda
+        tiempo en el ciclo. Un fallo persistente se sigue informando en este mismo ciclo."""
+        data, error = self.fetch_openweather(city)
+        if (error and error != "TIMEOUT" and self.is_connectivity_error(error)
+                and deadline - time.monotonic() > self.ow_timeout / 2):
+            data, error = self.fetch_openweather(city)
+        return data, error
+
     def run_cycle(self):
         """Un ciclo: una consulta concurrente por ciudad distinta (con límite de espera, una ciudad
-        lenta no retiene a las demás); su resultado se comparte entre las WS de esa ciudad."""
+        lenta no retiene a las demás); su resultado se comparte entre las WS de esa ciudad.
+        Todo el ciclo cabe en el intervalo de 4 s: lo que no termina a tiempo sigue en segundo plano,
+        no se repite encima en el ciclo siguiente y una respuesta de OpenWeather llegada fuera de su
+        ciclo no se usa (cuenta como sin respuesta a tiempo)."""
+        cycle_start = time.monotonic()
+        cycle_deadline = cycle_start + self.interval - self.CYCLE_MARGIN
+        ow_deadline = min(cycle_start + self.ow_timeout + 0.3, cycle_deadline)
         self.reload_cities_if_changed()
         with self.lock:
             stations = dict(self.cities)
@@ -483,25 +541,40 @@ class WeatherControlOffice:
                 real_cities.setdefault(city.strip().lower(), city)
         if not stations:
             return
-        pool = ThreadPoolExecutor(max_workers=max(1, len(real_cities), len(stations)))
+        pool = ThreadPoolExecutor(max_workers=2 * len(real_cities) + len(stations) + 1)
         try:
-            futures = {key: pool.submit(self.fetch_openweather, city) for key, city in real_cities.items()}
-            wait(list(futures.values()), timeout=self.ow_timeout + 0.5)
+            futures = {}
+            for key, city in real_cities.items():
+                with self.lock:
+                    prev = self._inflight.get(f"ow:{key}")
+                    still_running = prev is not None and not prev.done()
+                # Consulta de un ciclo anterior aún sin terminar: no se lanza otra encima y este ciclo
+                # tampoco tiene respuesta a tiempo. Su resultado tardío no se usa (si se usara, un
+                # OpenWeather lento pero constante alternaría "error" y "recuperado" en cada ciclo).
+                futures[key] = None if still_running else \
+                    self._submit_once(pool, f"ow:{key}", self._fetch_until, city, ow_deadline)
+            wait([f for f in futures.values() if f is not None],
+                 timeout=max(0.0, ow_deadline - time.monotonic()))
             results = {}
-            for key, fut in futures.items():
-                data, error = fut.result() if fut.done() else (None, "TIMEOUT")
-                weather_any = self.interpret_openweather("", real_cities[key], data) if data is not None else None
-                self._report_openweather(real_cities[key], error or (None if weather_any else "RESPUESTA_NO_VALIDA"))
-                results[key] = weather_any
             jobs = []
+            for key, fut in futures.items():
+                # Sin respuesta dentro del ciclo: fallo real de este ciclo
+                data, error = fut.result() if (fut is not None and fut.done()) else (None, "TIMEOUT")
+                weather_any = self.interpret_openweather("", real_cities[key], data) if data is not None else None
+                error = error or (None if weather_any else "RESPUESTA_NO_VALIDA")
+                if self._report_openweather(real_cities[key], error):
+                    jobs.append(self._submit_once(pool, f"err:{key}", self._sync_weather_error,
+                                                  real_cities[key], error))
+                results[key] = weather_any
             for ws_id, city in stations.items():
                 if ws_id in simulated:
                     weather = self.simulated_weather(ws_id, city)
                 else:
                     shared = results.get(city.strip().lower())
                     weather = dict(shared, ws_id=ws_id, city=city) if shared else None
-                jobs.append(pool.submit(self._process_station, ws_id, city, weather))
-            wait(jobs, timeout=max(1.0, self.interval))
+                if weather is not None:
+                    jobs.append(self._submit_once(pool, f"ws:{ws_id}", self._process_station, ws_id, city, weather))
+            wait(jobs, timeout=max(0.0, cycle_deadline - time.monotonic()))
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
@@ -522,19 +595,49 @@ class WeatherControlOffice:
     # --------------------------------------------------------------------------
     # MENÚ INTERACTIVO EN TIEMPO REAL (SEGÚN NOTA DE CORRECCIÓN DEL ENUNCIADO)
     # --------------------------------------------------------------------------
+    MENU_TEXT = "\n" + "\n".join([
+        "=" * 65,
+        "  WM_W - Weather Control Office (Control Meteorológico)",
+        "  Comandos disponibles:",
+        "    s               -> Mostrar estado del clima actual de todas las WS",
+        "    c <WS> <ciudad> -> Modificar ciudad de una WS (ej: c WS-01 London)",
+        "    f <WS> [temp]   -> Simular helada/congelación (ej: f WS-01 -3)",
+        "    r <WS>          -> Simular lluvia (ej: r WS-01)",
+        "    ok <WS> [temp]  -> Simular clima favorable (ej: ok WS-01 22)",
+        "    k <api_key>     -> Actualizar API Key de OpenWeather",
+        "    q               -> Salir",
+        "=" * 65,
+    ]) + "\n\n"
+
+    @classmethod
+    def _install_menu_redraw(cls) -> bool:
+        """Vuelve a mostrar el menú al recibir SIGWINCH: deploy/lab.sh la envía al conectarse con
+        'docker attach', que no repite la salida anterior. Se escribe con os.write para no chocar con un
+        print en curso de otro hilo. SIGWINCH se ignora por defecto. Solo desde el hilo principal."""
+        import signal
+        if not hasattr(signal, "SIGWINCH") or threading.current_thread() is not threading.main_thread():
+            return False
+
+        last = [0.0]
+
+        def _redraw(signum, frame):
+            # Varias señales seguidas (docker attach + lab.sh) producen un único redibujado
+            now = time.monotonic()
+            if now - last[0] < 1.5:
+                return
+            last[0] = now
+            try:
+                os.write(sys.stdout.fileno(), cls.MENU_TEXT.encode("utf-8", "replace"))
+            except Exception:
+                pass
+
+        signal.signal(signal.SIGWINCH, _redraw)
+        return True
+
     def run_cli_menu(self):
         time.sleep(0.5)
-        print("\n" + "=" * 65)
-        print("  WM_W - Weather Control Office (Control Meteorológico)")
-        print("  Comandos disponibles:")
-        print("    s               -> Mostrar estado del clima actual de todas las WS")
-        print("    c <WS> <ciudad> -> Modificar ciudad de una WS (ej: c WS-01 London)")
-        print("    f <WS> [temp]   -> Simular helada/congelación (ej: f WS-01 -3)")
-        print("    r <WS>          -> Simular lluvia (ej: r WS-01)")
-        print("    ok <WS> [temp]  -> Simular clima favorable (ej: ok WS-01 22)")
-        print("    k <api_key>     -> Actualizar API Key de OpenWeather")
-        print("    q               -> Salir")
-        print("=" * 65 + "\n")
+        print(self.MENU_TEXT, end="", flush=True)
+        self._install_menu_redraw()
 
         while self.running:
             try:

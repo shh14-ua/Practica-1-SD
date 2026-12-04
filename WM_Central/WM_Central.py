@@ -791,14 +791,16 @@ class WMCentral:
         with self.lock:
             if error_code:
                 prev = self.weather_service_errors.get(key)
+                same = bool(prev) and prev.get("error") == error_code
                 self.weather_service_errors[key] = {
                     "city": city_clean,
                     "error": error_code,
                     "detail": detail or "Conexión con OpenWeather no disponible",
                     "message": self.weather_error_text(city_clean, error_code, detail),
-                    "timestamp": datetime.now().strftime("%H:%M:%S"),
+                    # WM_W repite el aviso en cada ciclo mientras dura: se conserva la hora de inicio
+                    "timestamp": prev["timestamp"] if same else datetime.now().strftime("%H:%M:%S"),
                 }
-                if not prev or prev.get("error") != error_code:
+                if not same:
                     msg = self.weather_error_text(city_clean, error_code, detail)
                     self.log(msg)
                     self.audit_event("WM_W", source_ip or "WM_W", "WEATHER_ERROR", msg)
