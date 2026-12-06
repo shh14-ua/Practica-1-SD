@@ -175,6 +175,8 @@ class WMCentral:
 
     #inicializar la BD: se prepara la BD y se asegura de que existen
     #las tablas necesarias
+    MAX_LAB_OPERATORS = 20   # operarios FO-01..FO-20 garantizados en la tabla de operarios
+
     def _init_db(self):
         with self.lock, self._get_db() as db:
             # Tabla de operarios autorizados
@@ -260,6 +262,11 @@ class WMCentral:
                     ("FO-05", "Operario 5 - Pedro Marín"),
                 ]
                 db.executemany("INSERT INTO operators VALUES (?, ?)", initial_ops)
+
+            # Operarios FO-01..FO-20 disponibles para el despliegue automatizado (deploy/lab.sh admite
+            # hasta 20). INSERT OR IGNORE: los ya existentes conservan su nombre y sus datos.
+            db.executemany("INSERT OR IGNORE INTO operators VALUES (?, ?)",
+                           [(f"FO-{n:02d}", f"Operario {n}") for n in range(1, self.MAX_LAB_OPERATORS + 1)])
 
             # Estaciones iniciales de ejemplo si la tabla está vacía
             cur = db.execute("SELECT COUNT(*) FROM stations")
@@ -505,7 +512,9 @@ class WMCentral:
             self.registry_checked_at = datetime.now().strftime("%H:%M:%S")
             if ok:
                 self.registry_registered = registered
-        if ok and was_available is not True:
+        if ok and was_available is False:
+            self.log("WM_Registry accesible de nuevo: estado de registro de las WS actualizado.")
+        elif ok and was_available is None:
             self.log("Estado de registro de las WS obtenido de WM_Registry.")
         elif not ok and was_available is not False:
             self.log(f"WM_Registry no accesible para consultar el estado de registro de las WS ({reason}).")
@@ -879,8 +888,12 @@ class WMCentral:
         now_str = datetime.now().strftime("%H:%M:%S")
         with self.lock:
             if city and city.strip().lower() in self.weather_service_errors:
+                # El clima válido puede llegar antes que la retirada explícita del aviso (WM_W envía
+                # ambas en paralelo): la recuperación se audita aquí para no perderla
                 self.weather_service_errors.pop(city.strip().lower(), None)
-                self.log(f"Conexión con OpenWeather restaurada para {city.strip()}.")
+                msg = f"Conexión con OpenWeather restaurada para {city.strip()}."
+                self.log(msg)
+                self.audit_event("WM_W", source_ip or "WM_W", "WEATHER_RESTORED", msg)
             prev_w = self.weather_status.get(clean_id)
             was_alert = clean_id in self.weather_alerts
 

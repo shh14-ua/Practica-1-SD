@@ -279,6 +279,23 @@ class IntermittentFailureTests(Base):
         self.assertNotIn("madrid", self.errors())
         self.assertEqual(len(self.audits("WEATHER_RESTORED")), 1)
 
+    def test_15b_restore_is_audited_once_whichever_message_arrives_first(self):
+        """WM_W envía en paralelo el clima válido y la retirada del aviso: sea cual sea el orden de
+        llegada, la recuperación se audita exactamente una vez."""
+        self.ready("WS-01")
+        for first_weather in (True, False):
+            before = len(self.audits("WEATHER_RESTORED"))
+            self.central.handle_weather_error("Madrid", "HTTP 503", "", "127.0.0.1")
+            if first_weather:
+                self.central.handle_weather_alert("WS-01", "Madrid", 12.0, "Clear", False, "", "127.0.0.1")
+                self.central.handle_weather_error("Madrid", "", "", "127.0.0.1")
+            else:
+                self.central.handle_weather_error("Madrid", "", "", "127.0.0.1")
+                self.central.handle_weather_alert("WS-01", "Madrid", 12.0, "Clear", False, "", "127.0.0.1")
+            self.assertNotIn("madrid", self.errors())
+            self.assertEqual(len(self.audits("WEATHER_RESTORED")) - before, 1,
+                             f"recuperación no auditada una vez (clima primero={first_weather})")
+
     def test_16_openweather_failure_keeps_station_alert_and_watering(self):
         self.ready("WS-02")
         FakeOpenWeather.responses = {"Oslo": (200, ow_body(-4, "Snow"), 0)}

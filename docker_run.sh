@@ -2,7 +2,7 @@
 # Script para ejecutar cualquiera de los módulos dentro de un contenedor Docker
 # (Cumpliendo el requisito del enunciado: "El uso de la tecnología Docker es obligatorio para el despliegue de cualquier módulo")
 
-IMAGE_NAME="wm_app"
+IMAGE_NAME="${WM_IMAGE:-wm_app}"   # WM_IMAGE: otra imagen (p. ej. en pruebas aisladas)
 
 # Comprobar si la imagen base existe, o construirla
 if [[ "$(docker images -q $IMAGE_NAME 2> /dev/null)" == "" ]]; then
@@ -69,7 +69,7 @@ case $MODO in
     # WM_W/ se monta como volumen: ciudades.json y api_key.txt (no versionado) se editan en caliente
     docker run $RUN_FLAGS --network=host \
       -v "$(pwd)/WM_W:/app/WM_W" \
-      -e WM_WEATHER_TOKEN -e OPENWEATHER_API_KEY \
+      -e WM_WEATHER_TOKEN -e OPENWEATHER_API_KEY -e OPENWEATHER_URL \
       $IMAGE_NAME python WM_W/WM_W.py "$@"
     ;;
   front)

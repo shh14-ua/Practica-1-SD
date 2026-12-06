@@ -1773,6 +1773,9 @@ class WaterManagementFlowTests(unittest.TestCase):
         tx_id = central.stations["WS-01"]["transaction_id"]
         self.assertTrue(self._wait_until(lambda: self._history_count(central, tx_id) == 1, 8))
         self.assertTrue(self._wait_until(lambda: central.stations["WS-01"]["status"] == common.STATUS_AVAILABLE, 3))
+        # Central envía ACK_FINISHED justo DESPUÉS de registrar el historial y pasar a DISPONIBLE:
+        # se espera a que llegue al tópico antes de leerlo (antes fallaba de forma intermitente)
+        self.assertTrue(self._wait_until(lambda: len(self._kafka_msgs(common.TOPIC_COMMANDS)) >= 2, 3))
 
         cmds, evts = self._kafka_msgs(common.TOPIC_COMMANDS), self._kafka_msgs(common.TOPIC_EVENTS)
         for m in cmds + evts:

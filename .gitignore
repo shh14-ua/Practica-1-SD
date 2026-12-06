@@ -48,3 +48,7 @@ WM_WS/.credentials/
 # Estado local del Engine (último número de secuencia de órdenes aceptado por clave)
 WM_WS/.engine_state/
 *.cred
+
+# Ciudades de WM_W generadas por deploy/lab.sh (a partir de deploy/estaciones.conf)
+WM_W/ciudades_despliegue.json
+deploy/estaciones.local.conf

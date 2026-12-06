@@ -715,10 +715,17 @@ class WSEngine:
     def run_interactive_menu(self):
         menu_text = (
             f"\n{COLOR_BOLD}COMANDOS EN ESTACIÓN ({self.ws_id}):{COLOR_RESET}\n"
-            f"  {COLOR_BOLD}k{COLOR_RESET} -> Alternar avería / fuga (KO <-> OK)\n"
-            f"  {COLOR_BOLD}s{COLOR_RESET} -> Iniciar riego MANUAL desde la propia estación\n"
-            f"  {COLOR_BOLD}f{COLOR_RESET} -> Finalizar suministro de riego en curso\n"
-            f"  {COLOR_BOLD}q{COLOR_RESET} -> Salir\n"
+            f"  {COLOR_BOLD}k{COLOR_RESET} -> Simular una avería o fuga del sensor (KO) y, al pulsar otra vez, su reparación\n"
+            f"       (OK). Con KO se detiene el riego en curso y el Monitor avisa a CENTRAL (FUGA); con\n"
+            f"       OK vuelve a DISPONIBLE (si CENTRAL la había bloqueado, sigue FUERA DE SERVICIO)\n"
+            f"  {COLOR_BOLD}s{COLOR_RESET} -> Iniciar un riego MANUAL desde la propia estación, sin límite de tiempo, hasta\n"
+            f"       pulsar f. Requiere enlace con el Monitor, conexión con CENTRAL, clave vigente,\n"
+            f"       ninguna avería y la estación DISPONIBLE\n"
+            f"  {COLOR_BOLD}f{COLOR_RESET} -> Finalizar el riego en curso (manual u ordenado por un operario) y enviar su\n"
+            f"       resumen a CENTRAL\n"
+            f"  {COLOR_BOLD}q{COLOR_RESET} -> Cerrar este Engine (en el laboratorio también detiene su contenedor; si estaba\n"
+            f"       regando, el riego se da por terminado)\n"
+            f"  Para dejar el menú sin cerrar el Engine (lab.sh attach / docker attach): Ctrl-P Ctrl-Q\n"
         )
         print(menu_text, flush=True)
         # Al conectarse con 'docker attach' (deploy/lab.sh attach) se recibe SIGWINCH: se vuelve a mostrar el menú

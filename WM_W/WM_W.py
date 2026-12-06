@@ -598,14 +598,23 @@ class WeatherControlOffice:
     MENU_TEXT = "\n" + "\n".join([
         "=" * 65,
         "  WM_W - Weather Control Office (Control Meteorológico)",
+        "  Cada 4 s se consulta OpenWeather y se informa a CENTRAL del clima de cada WS.",
         "  Comandos disponibles:",
-        "    s               -> Mostrar estado del clima actual de todas las WS",
-        "    c <WS> <ciudad> -> Modificar ciudad de una WS (ej: c WS-01 London)",
-        "    f <WS> [temp]   -> Simular helada/congelación (ej: f WS-01 -3)",
-        "    r <WS>          -> Simular lluvia (ej: r WS-01)",
-        "    ok <WS> [temp]  -> Simular clima favorable (ej: ok WS-01 22)",
-        "    k <api_key>     -> Actualizar API Key de OpenWeather",
-        "    q               -> Salir",
+        "    s               -> Mostrar el clima actual de cada WS: ciudad, temperatura, condición,",
+        "                       si hay alerta y el origen del dato (OPENWEATHER API o SIMULACIÓN MANUAL)",
+        "    c <WS> <ciudad> -> Cambiar la ciudad de una WS sin reiniciar nada; desde el siguiente",
+        "                       ciclo se usan datos reales de esa ciudad (ej: c WS-01 Valencia)",
+        "    f <WS> [temp]   -> Simular una helada (por defecto -3 ºC): alerta climática, CENTRAL",
+        "                       detiene el riego y deja la WS FUERA DE SERVICIO (ej: f WS-01 -3)",
+        "    r <WS>          -> Simular lluvia: misma alerta y efecto que la helada (ej: r WS-01)",
+        "    ok <WS> [temp]  -> Simular clima favorable (por defecto 20 ºC): se cancela la alerta y",
+        "                       la WS vuelve a DISPONIBLE. Sigue simulada: para volver a los datos",
+        "                       reales use c <WS> <su ciudad> (ej: ok WS-01 22)",
+        "    k <api_key>     -> Cambiar la API key de OpenWeather en uso (solo en memoria: no se",
+        "                       guarda en disco)",
+        "    q               -> Cerrar WM_W (en el laboratorio también detiene su contenedor; CENTRAL",
+        "                       avisará de que no llegan datos meteorológicos)",
+        "  Para dejar el menú sin cerrar WM_W (lab.sh attach / docker attach): Ctrl-P Ctrl-Q",
         "=" * 65,
     ]) + "\n\n"
 
@@ -700,7 +709,7 @@ class WeatherControlOffice:
                     self.running = False
                     os._exit(0)
                 else:
-                    print("Comando no reconocido. Use 's', 'c <WS> <ciudad>', 'f <WS>', 'r <WS>', 'ok <WS>', 'q'.")
+                    print("Comando no reconocido. Use 's', 'c <WS> <ciudad>', 'f <WS> [temp]', 'r <WS>', 'ok <WS> [temp]', 'k <api_key>' o 'q'.")
             except Exception as e:
                 print(f"Error procesando comando: {e}")
 

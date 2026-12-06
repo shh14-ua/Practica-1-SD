@@ -455,6 +455,7 @@
   .act-fail { background: #991b1b; color: #fecaca; }
   .act-revoke { background: #854d0e; color: #fef08a; }
   .act-weather { background: #1e3a8a; color: #93c5fd; }
+  .act-ok { background: #14532d; color: #86efac; }
 
   .metrics-box {
     background: #090d16;
@@ -623,6 +624,10 @@
   .log-err { color: #fca5a5; background: rgba(239, 68, 68, 0.12); padding: 3px 8px; border-left: 3px solid #ef4444; border-radius: 3px; }
   .log-warn { color: #fde047; background: rgba(245, 158, 11, 0.12); padding: 3px 8px; border-left: 3px solid #f59e0b; border-radius: 3px; }
   .log-weather { color: #93c5fd; background: rgba(59, 130, 246, 0.12); padding: 3px 8px; border-left: 3px solid #3b82f6; border-radius: 3px; }
+  .log-ok { color: #86efac; background: rgba(34, 197, 94, 0.12); padding: 3px 8px; border-left: 3px solid #22c55e; border-radius: 3px; }
+  .event-text.ev-err { color: #fca5a5; }
+  .event-text.ev-warn { color: #fde047; }
+  .event-text.ev-ok { color: #86efac; }
 
   /* WEATHER CARDS (Paleta Release 1) */
   .weather-grid {
@@ -1244,7 +1249,13 @@ const STATION_COORDINATES = {
   "WS-13": { x: 230, y: 470 },
   "WS-14": { x: 720, y: 430 },
   "WS-15": { x: 670, y: 430 },
-  "WS-16": { x: 740, y: 460 }
+  "WS-16": { x: 740, y: 460 },
+  // WS-17..WS-20 (despliegue de hasta 20 estaciones): una por parque, sin solaparse con otros
+  // marcadores, sus etiquetas ni los nombres de los parques
+  "WS-17": { x: 340, y: 115 },
+  "WS-18": { x: 420, y: 385 },
+  "WS-19": { x: 515, y: 250 },
+  "WS-20": { x: 645, y: 530 }
 };
 
 function escapeHtml(rawVal) {
@@ -1255,6 +1266,80 @@ function escapeHtml(rawVal) {
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 }
+
+// @@CLASSIFY_EVENT_BEGIN@@
+/*
+ * Clasificación visual de los eventos de Central (logs y auditoría) según el SIGNIFICADO de la
+ * frase completa, no de palabras sueltas. Devuelve:
+ *   'err'  -> incidencia: fallo, fuga/avería, desconexión, denegación, rechazo, revocación, alerta
+ *   'warn' -> aviso: bloqueo, fuera de servicio, datos degradados, acción no aplicable
+ *   'ok'   -> evento positivo: recuperación, restauración, vuelta a DISPONIBLE
+ *   'info' -> informativo (apariencia neutra)
+ * Ejemplos: "Avería de fuga RESUELTA. Estación disponible de nuevo." es 'ok' aunque contenga
+ * "fuga"; "Conexión con OpenWeather restaurada" es 'ok'; "Estado cambiado: FUGA -> DISPONIBLE"
+ * es 'ok' y "DISPONIBLE -> FUGA" es 'err'. Las reglas se evalúan en orden y gana la primera.
+ */
+const EVENT_STATE_CLASS = {
+  "DISPONIBLE": "ok", "FUGA": "err", "DESCONECTADA": "err",
+  "FUERA DE SERVICIO": "warn", "REGANDO": "info"
+};
+const EVENT_TEXT_RULES = [
+  // 1. Informativos que contienen palabras de alarma pero no son incidencias
+  [/AVISO DE CLIMA RETIRADO|DUPLICADO IGNORADO|SIN ALTERAR EL RIEGO/, "info"],
+  // 2. Avisos de operación (Kafka reintentando, identificador no válido, acción no aplicable)
+  [/^AVISO\b|NO SE PUEDE BLOQUEAR|NO SE ENCONTRO/, "warn"],
+  // 3. Incidencia nueva aunque la estación ya estuviera bloqueada
+  [/INCIDENCIA REPORTADA|REVOCAD/, "err"],
+  // 4. Recuperaciones que aún no devuelven el servicio
+  [/(SIGUE|SEGUIRA|MANTIENE EN|SE MANTIENE)\s+(EN\s+)?FUERA DE SERVICIO/, "warn"],
+  // 5. Fallos expresados con negaciones o verbos de pérdida de servicio
+  [/NO SE PUDO|NO SE PUEDE ACTIVAR .*FUGA|NO PUEDE (PASAR|MANTENERSE)|PASA A FUGA|SE MANTIENE EN FUGA/, "err"],
+  [/IMPOSIBLE|NO ACCESIBLE|NO RESPONDE|NO COMPRENSIBLE|EL FALLO PERSISTE|NO ENVIADA|NO CONFIRMO|DENEGAD|RECHAZAD|INTERRUMPID/, "err"],
+  // 6. Datos meteorológicos degradados: los riegos continúan
+  [/SIN INFORMACION METEOROLOGICA|SIN DATOS/, "warn"],
+  // 7. Recuperaciones y vuelta al servicio ("RESTAURADA tras la caída" es positivo)
+  [/RESTAURAD|RESTABLECID|RECUPERAD|RESUELT|REACTIVAD|DE NUEVO|VUELVE A |ACTIVADA Y EN SERVICIO|ALERTA CANCELADA|SEGUIRA EN SERVICIO|OPERATIVO CONFIRMADO|CONECTADA Y AUTENTICADA|AUTENTICADA (CON EXITO|CORRECTAMENTE)/, "ok"],
+  // 8. Riego cancelado o detenido por una causa externa (no es una avería)
+  [/RIEGO CANCELADO|RIEGO DETENIDO|FINALIZARA NORMALMENTE/, "warn"],
+  // 9. Incidencias
+  [/FUGA|AVERIA|ERROR|FALLO|DESCONECTAD|INTEGRIDAD|TIMEOUT|TLS NO NEGOCIADO|CAIDA|ALERTA/, "err"],
+  // 10. Avisos
+  [/FUERA DE SERVICIO|BLOQUEAD|DETENID|CANCELAD|AVISO|NO SE PUEDE|YA EXISTE/, "warn"]
+];
+const EVENT_ACTION_RULES = [
+  [/^(WEATHER_ERROR_CLEARED|STATION_REGISTERED|WATERING_REQUEST|SUMMARY)$/, "info"],
+  [/RESTORED$|^AUTH_SUCCESS$|^FIXED_INCIDENCE$|^WEATHER_NORMAL$|^KEY_RENEWED$/, "ok"],
+  // Un rechazo o una denegación es una incidencia aunque el motivo sea una revocación (REJECTED_REVOKED)
+  [/FAIL|REJECT|DENIED|UNAUTHORIZED/, "err"],
+  [/FEED_LOST|REVOK|REVOCATION|BLOCK|STOPPED/, "warn"],
+  [/FAIL|REJECT|DENIED|UNAUTHORIZED|LEAK|ERROR|TIMEOUT|NOT_SENT|UNAVAILABLE|WEATHER_ALERT/, "err"]
+];
+
+function normalizeEventText(value) {
+  return String(value == null ? "" : value)
+    .normalize("NFD").replace(/[̀-ͯ]/g, "")
+    .toUpperCase().replace(/\s+/g, " ").trim();
+}
+
+function classifyEvent(text, action) {
+  const act = normalizeEventText(action);
+  // Las acciones de auditoría tienen significado propio; los cambios de estado dependen del destino
+  if (act && act !== "STATUS_CHANGE" && act !== "STATION_ACTIVATED") {
+    for (const [re, cls] of EVENT_ACTION_RULES) if (re.test(act)) return cls;
+  }
+  const t = normalizeEventText(text);
+  if (!t) return "info";
+  // Transición de estado ("A -> B", "queda B"): manda el estado al que se llega, no el de origen
+  const transitions = [...t.matchAll(/(?:->|\bQUEDA\b)\s*(DISPONIBLE|FUGA|DESCONECTADA|FUERA DE SERVICIO|REGANDO)\b/g)];
+  if (transitions.length) return EVENT_STATE_CLASS[transitions[transitions.length - 1][1]];
+  for (const [re, cls] of EVENT_TEXT_RULES) if (re.test(t)) return cls;
+  return "info";
+}
+// @@CLASSIFY_EVENT_END@@
+
+// Clase CSS de cada categoría en las consolas de eventos
+const EVENT_LOG_CLASS = { err: "log-err", warn: "log-warn", ok: "log-ok", info: "" };
+const EVENT_ICON = { err: "🚨 ", warn: "⚠️ ", ok: "✅ ", info: "" };
 
 /*
  * Sustituye el contenido de un panel que se actualiza cada pocos segundos SIN mover lo que el
@@ -1972,8 +2057,8 @@ function renderWeatherPanel(stations, weatherAlerts, weatherErrors, weatherFeed,
         items.push(`<div class="log-line log-err">🚨 <strong>[ALERTA ACTIVA - ${escapeHtml(wsId)} (${escapeHtml(w.city)})]</strong> ${Number(w.temp).toFixed(1)}ºC (${escapeHtml(w.condition)}) — ${escapeHtml(w.reason)}</div>`);
       });
       wmAudits.slice().reverse().forEach(a => {
-        const cls = (a.action === "WEATHER_ALERT" || a.action === "WEATHER_ERROR") ? "log-err"
-          : (a.action === "WEATHER_FEED_LOST" ? "log-warn" : "log-weather");
+        // Alertas/errores en rojo, "sin datos" en amarillo, restauraciones en verde, el resto neutro
+        const cls = EVENT_LOG_CLASS[classifyEvent(a.description, a.action)] || "log-weather";
         items.push(`<div class="log-line ${cls}"><span class="log-time">[${escapeHtml(a.timestamp)}]</span> <span class="log-ws">[${escapeHtml(a.entity)}]</span> <strong>${escapeHtml(a.action)}:</strong> ${escapeHtml(a.description)} ${a.details ? `(${escapeHtml(a.details)})` : ''}</div>`);
       });
       renderKeepingScroll(weatherMsgBox, items.join(''), 'top');
@@ -2020,24 +2105,25 @@ function renderErrorsAndLogs(stations, weatherErrors, weatherFeed, logs) {
     }
   });
 
-  // 2. Eventos de error/denegación en logs
-  const errKeywords = ["DENEGAD", "FUGA", "AVERÍA", "ERROR", "REVOCAD", "ALERTA", "DESCONECTAD", "RECHAZAD", "FALLO", "BLOQUEAD", "INTERRUMPID", "COMPRENSIBLE", "INTEGRIDAD", "IMPOSIBLE", "OPENWEATHER"];
+  // 2. Eventos relevantes del log, clasificados por el significado de la frase completa:
+  //    incidencias (rojo), avisos (amarillo) y recuperaciones (verde). Los informativos no se listan.
+  //    El contador solo cuenta incidencias y avisos, no las recuperaciones.
+  let warningCount = errorItems.length;
   logs.slice().reverse().forEach(l => {
     const text = l.message || l.msg || "";
-    const upper = text.toUpperCase();
-    if (errKeywords.some(k => upper.includes(k))) {
-      const isCrit = upper.includes("FUGA") || upper.includes("DENEGAD") || upper.includes("REVOCAD") || upper.includes("ALERTA") || upper.includes("COMPRENSIBLE") || upper.includes("INTEGRIDAD");
-      errorItems.push(
-        `<div class="log-line ${isCrit ? 'log-err' : 'log-warn'}">` +
-        `<span class="log-time">[${escapeHtml(l.time || '')}]</span> ` +
-        `<span class="log-ws">[${escapeHtml(l.ws || 'CENTRAL')}]</span> ` +
-        `${escapeHtml(text)}</div>`
-      );
-    }
+    const kind = classifyEvent(text);
+    if (kind === "info") return;
+    if (kind !== "ok") warningCount++;
+    errorItems.push(
+      `<div class="log-line ${EVENT_LOG_CLASS[kind]}">` +
+      `<span class="log-time">[${escapeHtml(l.time || '')}]</span> ` +
+      `<span class="log-ws">[${escapeHtml(l.ws || 'CENTRAL')}]</span> ` +
+      `${EVENT_ICON[kind]}${escapeHtml(text)}</div>`
+    );
   });
 
   const alertsBadge = document.getElementById('alertsCountBadge');
-  if (alertsBadge) alertsBadge.innerText = `${errorItems.length} aviso${errorItems.length === 1 ? '' : 's'}`;
+  if (alertsBadge) alertsBadge.innerText = `${warningCount} aviso${warningCount === 1 ? '' : 's'}`;
 
   const tabErrCnt = document.getElementById('tab-err-cnt');
   if (tabErrCnt) {
@@ -2062,13 +2148,12 @@ function renderErrorsAndLogs(stations, weatherErrors, weatherFeed, logs) {
     } else {
       renderKeepingScroll(feed, logs.slice(-25).reverse().map(l => {
         const msg = l.message !== undefined ? l.message : (l.msg || '');
-        const upper = msg.toUpperCase();
-        const isAlert = upper.includes("FUGA") || upper.includes("ERROR") || upper.includes("INTEGRIDAD") || upper.includes("REVOCAD") || upper.includes("ALERTA") || upper.includes("COMPRENSIBLE");
+        const kind = classifyEvent(msg);
         return `
           <div class="event-item">
             <span class="event-time">[${escapeHtml(l.time || '--:--:--')}]</span>
             <span class="event-ws">${escapeHtml(l.ws || 'CENTRAL')}</span>
-            <span class="event-text" style="${isAlert ? 'color:#fca5a5;' : ''}">${escapeHtml(msg)}</span>
+            <span class="event-text${kind === 'info' ? '' : ` ev-${kind}`}">${escapeHtml(msg)}</span>
           </div>
         `;
       }).join(''), 'top');
@@ -2083,8 +2168,9 @@ function renderErrorsAndLogs(stations, weatherErrors, weatherFeed, logs) {
     renderKeepingScroll(logBox, logs.map(l => {
       const timePart = l.time ? `<span class="log-time">[${escapeHtml(l.time)}]</span> ` : '';
       const wsPart = l.ws ? `<span class="log-ws">[${escapeHtml(l.ws)}]</span> ` : '';
-      const msgText = escapeHtml(l.message !== undefined ? l.message : (l.msg || ''));
-      return `<div class="log-line">${timePart}${wsPart}${msgText}</div>`;
+      const rawMsg = l.message !== undefined ? l.message : (l.msg || '');
+      const kindClass = EVENT_LOG_CLASS[classifyEvent(rawMsg)];
+      return `<div class="log-line${kindClass ? ` ${kindClass}` : ''}">${timePart}${wsPart}${escapeHtml(rawMsg)}</div>`;
     }).join(''), 'bottom');
   }
 }
@@ -2113,8 +2199,9 @@ function renderAuditPanel(stations, audits) {
     revokedStations.forEach(s => {
       secItems.push(`<div class="log-line log-warn">🚫 <strong>[${escapeHtml(s.id)}] CLAVES REVOCADAS:</strong> Estación fuera de servicio; pendiente de re-autenticación con credencial renovada.</div>`);
     });
-    audits.filter(a => /FAIL|REVOKE|REJECT|RESTORED|UNAUTHORIZED/i.test(a.action || '')).slice(-8).reverse().forEach(a => {
-      const cls = /FAIL|REJECT|UNAUTHORIZED/i.test(a.action) ? 'log-err' : (/REVOKE/i.test(a.action) ? 'log-warn' : 'log-weather');
+    // KEY_REVOCATION no contiene "REVOKE": se busca también "REVOC" para no perder las revocaciones
+    audits.filter(a => /FAIL|REVOKE|REVOC|REJECT|RESTORED|UNAUTHORIZED/i.test(a.action || '')).slice(-8).reverse().forEach(a => {
+      const cls = EVENT_LOG_CLASS[classifyEvent(a.description, a.action)] || 'log-weather';
       secItems.push(`<div class="log-line ${cls}"><span class="log-time">[${escapeHtml(a.timestamp)}]</span> <span class="log-ws">[${escapeHtml(a.entity)}]</span> <strong>${escapeHtml(a.action)}:</strong> ${escapeHtml(a.description)} ${a.details ? `(${escapeHtml(a.details)})` : ''}</div>`);
     });
 
@@ -2204,11 +2291,11 @@ function renderAuditTable() {
     return;
   }
   renderKeepingScroll(auditScroll, audits.slice().reverse().map(a => {
-    let actClass = "act-auth";
     const act = String(a.action || '');
-    if (act.includes("FAIL") || act.includes("ALERT") || act.includes("LEAK") || act.includes("REJECT") || act.includes("ERROR")) actClass = "act-fail";
-    if (act.includes("REVOKE")) actClass = "act-revoke";
-    if (act.includes("WEATHER")) actClass = "act-weather";
+    // Rojo: incidencia; ámbar: aviso; verde: recuperación; azul: informativo (meteorológico o no)
+    const kind = classifyEvent(a.description, act);
+    const actClass = { err: "act-fail", warn: "act-revoke", ok: "act-ok" }[kind]
+      || (act.includes("WEATHER") ? "act-weather" : "act-auth");
     const ts = splitAuditTimestamp(a.timestamp);
     const when = ts.raw
       ? `${ts.date ? `<span style="color: var(--text-muted);">${escapeHtml(ts.date)}</span><br>` : ''}<strong>${escapeHtml(ts.time)}</strong>`

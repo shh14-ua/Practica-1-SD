@@ -11,11 +11,18 @@ Ayudante de deploy/lab.sh. Se ejecuta DENTRO de la imagen wm_app (no requiere he
   check-https URL CA HOST             GET por HTTPS validado con CA (respuesta 2xx).
   check-http URL                      GET por HTTP (respuesta 200).
   check-kafka BOOTSTRAP               Metadatos reales del broker: debe anunciar BOOTSTRAP.
+  busy-ports PUERTO...                Imprime los puertos locales (127.0.0.1) que ya tienen algo escuchando.
+  gen-cities ESTACIONES SALIDA N [--reset]
+      Genera el fichero de ciudades de WM_W (JSON {"WS-01": "Madrid", ...}) para WS-01..WS-N a partir
+      de deploy/estaciones.conf. Conserva la ciudad que ya tenga cada WS en SALIDA (cambiada desde el
+      menú de WM_W o a mano) salvo con --reset. Solo reescribe el fichero si cambia: WM_W lo relee en
+      caliente, sin reiniciarse. Avisa si se supera el límite de consultas de OpenWeather.
 
 Códigos de salida: 0 correcto, 1 fallo de conectividad/validación, 3 certificado existente distinto.
 Nunca imprime secretos (no maneja ninguno).
 """
 import hashlib
+import json
 import ipaddress
 import os
 import shutil
@@ -156,9 +163,96 @@ def cmd_check_kafka(bootstrap):
     return 0
 
 
+def cmd_busy_ports(*ports):
+    """Se ejecuta en la red 'host' de Docker: ve los puertos de los contenedores de esa red, también
+    con Docker Desktop (donde la red 'host' es la de su máquina virtual y no la del sistema)."""
+    for p in ports:
+        try:
+            with socket.create_connection(("127.0.0.1", int(p)), timeout=0.5):
+                print(p)
+        except (OSError, ValueError):
+            pass
+    return 0
+
+
+OW_CALLS_PER_MIN = 60      # plan gratuito de OpenWeather
+WM_W_INTERVAL = 4.0        # s entre consultas de WM_W (una por ciudad distinta)
+
+
+def read_stations(path):
+    """Lee deploy/estaciones.conf: 'WS-01 | Ubicación | Ciudad' por línea. Devuelve {id: (ubic, ciudad)}."""
+    stations = {}
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [x.strip() for x in line.split("|")]
+            if len(parts) != 3 or not all(parts):
+                raise ValueError(f"{path}:{n}: formato esperado 'WS-NN | Ubicación | Ciudad'")
+            stations[parts[0].upper()] = (parts[1], parts[2])
+    return stations
+
+
+def cmd_gen_cities(stations_file, out_file, n, *flags):
+    try:
+        n = int(n)
+        stations = read_stations(stations_file)
+    except (ValueError, OSError) as exc:
+        print(f"  Ciudades de WM_W: ERROR ({exc})")
+        return 1
+    ids = [f"WS-{i:02d}" for i in range(1, n + 1)]
+    missing = [ws for ws in ids if ws not in stations]
+    if missing:
+        print(f"  Ciudades de WM_W: ERROR, faltan en {stations_file}: {', '.join(missing)}")
+        return 1
+    current = {}
+    if os.path.isfile(out_file) and "--reset" not in flags:
+        try:
+            with open(out_file, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                current = {str(k).upper(): str(v) for k, v in data.items() if str(v).strip()}
+        except (OSError, ValueError):
+            current = {}
+    cities = {ws: current.get(ws) or stations[ws][1] for ws in ids}
+    kept = [ws for ws in ids if ws in current and current[ws] != stations[ws][1]]
+    previous = None
+    if os.path.isfile(out_file):
+        try:
+            with open(out_file, encoding="utf-8") as f:
+                previous = json.load(f)
+        except (OSError, ValueError):
+            previous = None
+    if previous != cities:
+        tmp = out_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cities, f, indent=4, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, out_file)
+        state = "actualizado (WM_W lo aplica en caliente)"
+    else:
+        state = "sin cambios"
+    distinct = sorted({c.strip().lower() for c in cities.values()})
+    per_min = len(distinct) * 60.0 / WM_W_INTERVAL
+    print(f"  Ciudades de WM_W: {len(ids)} estaciones (WS-01..WS-{n:02d}), {len(distinct)} ciudades distintas "
+          f"-> {per_min:.0f} consultas/min a OpenWeather; fichero {state}.")
+    if kept:
+        print(f"  Se conservan las ciudades cambiadas en ejecución de: {', '.join(kept)} (--reset para volver a estaciones.conf)")
+    if per_min > OW_CALLS_PER_MIN:
+        print(f"  AVISO: se supera el límite gratuito de OpenWeather ({OW_CALLS_PER_MIN}/min). Con WM_W cada "
+              f"{WM_W_INTERVAL:g} s el máximo son {int(OW_CALLS_PER_MIN * WM_W_INTERVAL // 60)} ciudades distintas.")
+        return 4
+    if per_min == OW_CALLS_PER_MIN:
+        print(f"  AVISO: {per_min:.0f} consultas/min es justo el límite gratuito de OpenWeather, sin margen: "
+              f"con {len(distinct) - 1} ciudades distintas habría margen.")
+    return 0
+
+
 COMMANDS = {
     "fetch-cert": cmd_fetch_cert, "verify-cert": cmd_verify_cert, "check-tls": cmd_check_tls,
     "check-https": cmd_check_https, "check-http": cmd_check_http, "check-kafka": cmd_check_kafka,
+    "gen-cities": cmd_gen_cities, "busy-ports": cmd_busy_ports,
 }
 
 if __name__ == "__main__":

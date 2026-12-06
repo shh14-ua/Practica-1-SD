@@ -392,6 +392,87 @@ class RegistryRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(404, {"status": "error", "message": "Endpoint no encontrado"})
 
 
+class TLSThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    """Servidor HTTPS con un hilo por conexión y handshake TLS dentro de ese hilo.
+
+    Antes el socket de escucha se envolvía con TLS, de modo que el handshake se hacía dentro de
+    accept() en el único hilo del servidor y sin timeout: una conexión TCP que no completaba TLS
+    (escáner, cliente en claro o conexión abierta sin enviar nada) bloqueaba a todos los demás.
+
+    Ahora:
+      - accept() solo acepta TCP y entrega la conexión a un hilo nuevo inmediatamente.
+      - Cada hilo negocia TLS con HANDSHAKE_TIMEOUT; si no termina, se cierra solo esa conexión.
+      - La petición HTTP posterior tiene REQUEST_TIMEOUT, para que no quede un hilo retenido.
+      - Como máximo MAX_CONNECTIONS conexiones simultáneas: las que excedan el límite se cierran
+        al instante en lugar de crear hilos sin control.
+    El certificado, la versión de TLS y la lógica de la API REST no cambian.
+    """
+
+    daemon_threads = True
+    request_queue_size = 128
+    HANDSHAKE_TIMEOUT = 10.0
+    REQUEST_TIMEOUT = 30.0
+    MAX_CONNECTIONS = 64
+
+    def __init__(self, server_address, handler_class, ssl_ctx: ssl.SSLContext, log=None,
+                 handshake_timeout: Optional[float] = None, request_timeout: Optional[float] = None,
+                 max_connections: Optional[int] = None):
+        self.ssl_ctx = ssl_ctx
+        self._log = log or (lambda msg: None)
+        self.handshake_timeout = handshake_timeout or self.HANDSHAKE_TIMEOUT
+        self.request_timeout = request_timeout or self.REQUEST_TIMEOUT
+        self._slots = threading.BoundedSemaphore(max_connections or self.MAX_CONNECTIONS)
+        super().__init__(server_address, handler_class)
+
+    def verify_request(self, request, client_address) -> bool:
+        # Se ejecuta en el hilo de accept(): nunca espera (adquisición no bloqueante)
+        if self._slots.acquire(blocking=False):
+            return True
+        self._log(f"Conexión rechazada desde {client_address[0]}: demasiadas conexiones simultáneas.")
+        return False
+
+    def process_request(self, request, client_address):
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()  # el hilo no llegó a arrancar: libera su plaza
+            raise
+
+    def _tls_handshake(self, request, client_address):
+        """Negocia TLS con timeout. Devuelve el socket cifrado o None (la conexión queda cerrada)."""
+        tls = None
+        request.settimeout(self.handshake_timeout)
+        try:
+            tls = self.ssl_ctx.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
+            tls.do_handshake()
+        except (ssl.SSLError, OSError) as exc:
+            reason = getattr(exc, "reason", None) or str(exc) or exc.__class__.__name__
+            self._log(f"Conexión rechazada desde {client_address[0]}: TLS no negociado ({reason}).")
+            for s in (tls, request):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            return None
+        tls.settimeout(self.request_timeout)
+        return tls
+
+    def process_request_thread(self, request, client_address):
+        conn = request
+        try:
+            tls = self._tls_handshake(request, client_address)
+            if tls is None:
+                return
+            conn = tls
+            self.finish_request(tls, client_address)
+        except Exception:
+            self.handle_error(conn, client_address)
+        finally:
+            self.shutdown_request(conn)
+            self._slots.release()
+
+
 class WMRegistry:
     """Módulo principal WM_Registry."""
 
@@ -451,19 +532,20 @@ class WMRegistry:
         self._ensure_tls_certificates()
 
         server_address = ("0.0.0.0", self.port)
-        httpd = http.server.ThreadingHTTPServer(server_address, RegistryRequestHandler)
 
-        # Envolvemos el socket con TLS/HTTPS obligatorio (sin fallback a HTTP sin cifrar)
+        # TLS/HTTPS obligatorio (sin fallback a HTTP sin cifrar). El socket de escucha queda en TCP:
+        # el handshake TLS de cada conexión se negocia en su propio hilo (TLSThreadingHTTPServer),
+        # para que un cliente que no complete TLS no bloquee el accept() de los demás.
         ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         try:
             ssl_ctx.load_cert_chain(self.cert_file, self.key_file)
-            httpd.socket = ssl_ctx.wrap_socket(httpd.socket, server_side=True)
         except Exception as e:
-            httpd.server_close()
             raise RuntimeError(
                 f"ERROR CRÍTICO DE SEGURIDAD: No se pudo iniciar WM_Registry en HTTPS ({e}). "
                 f"Se aborta el inicio para evitar comunicación HTTP sin cifrar."
             ) from e
+        httpd = TLSThreadingHTTPServer(server_address, RegistryRequestHandler, ssl_ctx, log=self.log)
+        self.httpd = httpd
 
         self.log(f"Servidor de Registro iniciado en HTTPS://0.0.0.0:{self.port}/")
         try:

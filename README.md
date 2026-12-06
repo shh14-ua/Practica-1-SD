@@ -60,6 +60,7 @@ Sistema distribuido de gestión, supervisión y seguridad del riego en parques y
 - **Front (Node.js Web Dashboard):**
   Servidor Node.js ligero que consume `API_Central` y muestra el cuadro de mandos interactivo:
   - Estados de las WS con los colores oficiales de la especificación (Verde = Disponible, Verde parpadeante = Regando, Rojo = Fuga, Naranja = Fuera de Servicio, Gris = Desconectada).
+  - Eventos y auditoría clasificados por el significado de la frase completa: incidencias (errores, fugas, desconexiones, denegaciones) en rojo, avisos en ámbar, recuperaciones y vuelta a DISPONIBLE en verde e informativos en neutro.
   - Estado de las claves de seguridad simétricas y botón para **"Restaurar / Revocar Claves"**.
   - Alertas climáticas de `WM_W` y temperatura actual por ciudad.
   - Registro de auditoría en vivo: la pestaña «Auditoría» muestra los últimos 100 eventos (`GET /api/audit`, consultado solo mientras la pestaña está abierta) con fecha, hora, IP de origen, entidad, acción y descripción.
@@ -91,7 +92,7 @@ Practica-1-SD/
 ├── WM_W/
 │   ├── WM_W.py                 # Weather Control Office (OpenWeather + simulación)
 │   ├── ciudades.json           # Ubicaciones de las WS editables en caliente
-│   └── ciudades_lab.json       # Ciudades del escenario del laboratorio (WS-01 Madrid, WS-02 Seville)
+│   └── ciudades_lab.json       # Ciudades del escenario anterior (2 WS); lab.sh genera ciudades_despliegue.json (no versionado)
 ├── WM_WS/
 │   ├── WM_WS_M.py              # Monitor (HTTPS con Registry, TLS y canal cifrado con Central)
 │   └── WM_WS_E.py              # Engine (actuador, sensor, telemetría Kafka cifrada)
@@ -105,7 +106,8 @@ Practica-1-SD/
 │       └── index.html          # Dashboard web en tiempo real
 ├── deploy/
 │   ├── lab.sh                  # Despliegue automatizado de los PCs del laboratorio (Docker)
-│   ├── lab.conf                # Configuración pública del laboratorio (IPs de AWS, huellas, WS, FO)
+│   ├── lab.conf                # Configuración pública del laboratorio (IPs de AWS, huellas, cantidades, puertos)
+│   ├── estaciones.conf         # Ubicación y ciudad de WS-01..WS-20
 │   └── lab_check.py            # Comprobaciones previas y descarga verificada de certificados
 ├── prompts/                    # Prompts de IA utilizados
 ├── common.py                   # Protocolos de sockets, Kafka y utilidades
@@ -215,34 +217,45 @@ git clone https://github.com/shh14-ua/Practica-1-SD.git && cd Practica-1-SD    #
 ./deploy/lab.sh check pc1      # (o pc2) comprobación previa: certificados, Central TLS, Registry HTTPS, API_Central y Kafka
 ```
 
-**Arranque:**
+**Arranque (con el número de instancias que se pida en la corrección, de 1 a 20 de cada tipo):**
 ```bash
-./deploy/lab.sh pc1 up         # PC 1: wm-w, fo01, fo02
-./deploy/lab.sh pc2 up         # PC 2: ws01-m, ws01-e, ws02-m, ws02-e (cada Engine tras autenticarse su Monitor)
+./deploy/lab.sh pc1 up --fo 7 --ws 5   # PC 1: WM_W + FO-01..FO-07; WM_W atiende las estaciones WS-01..WS-05
+./deploy/lab.sh pc2 up --ws 5          # PC 2: WS-01..WS-05 (Monitor + Engine cada una; cada Engine tras autenticarse su Monitor)
+
+./deploy/lab.sh pc1 up                 # sin opciones: la última cantidad usada en ese PC (la primera vez, 2 FO y 2 WS)
+./deploy/lab.sh pc2 up --ws 8          # ampliar: crea WS-06..WS-08 sin detener ni duplicar WS-01..WS-05
+./deploy/lab.sh pc1 up --fo 7 --ws 8   # (y en el PC 1, para que WM_W atienda también WS-06..WS-08, sin reiniciarse)
+./deploy/lab.sh pc2 up --ws 5 --dry-run   # muestra el plan (IDs, contenedores, puertos, ubicaciones) sin ejecutar nada
 ```
+Al terminar, `up` muestra un resumen por componente (estado, autenticación del Monitor en Central, enlace del Engine con su Monitor, estaciones que WM_W notifica a Central y último aviso de cada componente) y la lista de errores (p. ej. un puerto local ocupado); termina con código distinto de 0 si algo falla. Pedir menos instancias de las que hay en marcha no detiene ninguna: el script avisa de cuáles siguen activas y cómo detenerlas.
+
 Para lanzarlos uno a uno delante del profesor: `./deploy/lab.sh pc2 start ws01-m`, `./deploy/lab.sh pc2 start ws01-e`...
 
-**Menús de los componentes:** `./deploy/lab.sh attach <componente>` (p. ej. `attach fo01`, `attach ws01-m`, `attach wm-w`). El menú aparece automáticamente al conectarse; **para salir sin detener el componente: Ctrl-P Ctrl-Q**. `./deploy/lab.sh pc1 terminals` abre un terminal por componente (si hay `gnome-terminal`).
+**Menús de los componentes:** `./deploy/lab.sh attach <componente>` (p. ej. `attach fo07`, `attach ws05-m`, `attach wm-w`). El menú aparece automáticamente al conectarse; **para salir sin detener el componente: Ctrl-P Ctrl-Q**. `./deploy/lab.sh pc2 terminals ws01 ws05-m` abre una ventana con una pestaña por componente indicado (si hay `gnome-terminal`); sin indicar componentes solo se abren si hay 8 o menos en marcha.
 
 | Orden | Efecto |
 |---|---|
-| `./deploy/lab.sh pc1\|pc2 status` | Estado de los componentes del PC |
-| `./deploy/lab.sh pc2 start ws01-m` | Arranca un componente concreto (si ya está en marcha no hace nada) |
+| `./deploy/lab.sh pc1\|pc2 status [c..]` | Estado, autenticación/enlace y último aviso de todos o de los componentes indicados |
+| `./deploy/lab.sh logs ws05-m [-n 50] [-f]` | Log de un componente |
+| `./deploy/lab.sh pc2 start ws05` | Arranca (o crea) un componente o una estación completa (`ws05` = `ws05-m` y `ws05-e`); si ya está en marcha no hace nada |
 | `./deploy/lab.sh pc2 stop ws01-e` | **Caída** de un componente (pruebas de resiliencia); el resto sigue funcionando |
 | `./deploy/lab.sh pc2 start ws01-e` | **Recuperación**: reanuda el mismo contenedor con sus datos (credencial, estado del Engine) |
-| `./deploy/lab.sh pc2 restart [componente]` | Reinicia uno o todos los componentes del PC |
+| `./deploy/lab.sh pc1 restart fo07` | Reinicia uno, varios o (sin nombre) todos los componentes del PC |
 | `./deploy/lab.sh pc1\|pc2 up` | Tras reiniciar el PC (o si algo se detuvo): comprueba y arranca lo que falte |
-| `./deploy/lab.sh pc2 down` | Detiene y elimina los contenedores (conserva `data/`) |
+| `./deploy/lab.sh pc2 down [c..]` | Elimina todos o los contenedores indicados (conserva `data/`) |
+| `./deploy/lab.sh pc1 cities [--reset]` | Regenera las ciudades de WM_W; `--reset` descarta los cambios hechos en ejecución |
 | `./deploy/lab.sh setup pc2 --replace-certs` | Sustituye los certificados guardados (solo si los nuevos están autorizados; guarda copia `.bak`) |
 
-Componentes: PC 1 → `wm-w`, `fo01`, `fo02`; PC 2 → `ws01-m`, `ws01-e`, `ws02-m`, `ws02-e`.
+Componentes: PC 1 → `wm-w`, `fo01`..`fo20`; PC 2 → `ws01-m`, `ws01-e` .. `ws20-m`, `ws20-e`.
 
-- **Configuración** (`deploy/lab.conf`, sin secretos): IPs y puertos de AWS, huellas SHA-256 autorizadas de los certificados, estaciones (ID, ubicación, puerto local), operarios y fichero de ciudades de WM_W (`WM_W/ciudades_lab.json`). Para cambios locales cree `deploy/lab.local.conf` (no versionado) con solo las variables a sustituir; así un `git pull` nunca pisa la configuración local (el script avisa si `lab.conf` tiene cambios sin versionar).
-- **Más instancias** (escalabilidad): añada la WS en `deploy/lab.local.conf` del PC 2, p. ej. `WS_IDS=(WS-01 WS-02 WS-03)`, `WS_PORTS=(6001 6002 6003)`, `WS_LOCS=("Madrid Centro" "Sevilla Sur" "Alicante Norte")`, y arránquela con `./deploy/lab.sh pc2 start ws03-m ws03-e`; añada su ciudad en el fichero de ciudades de WM_W (PC 1), que se aplica sin reiniciar. Igual con operarios: `FO_IDS=(FO-01 FO-02 FO-03)` y `./deploy/lab.sh pc1 start fo03`. También se pueden lanzar instancias a mano con `./docker_run.sh` (sección siguiente).
+- **Identificadores y puertos**: se generan solos y sin duplicados: `FO-01`..`FO-NN` y `WS-01`..`WS-NN`; contenedores `wm_fo07`, `wm_ws05_m`, `wm_ws05_e`. El Monitor de `WS-NN` escucha a su Engine en `127.0.0.1:(6000 + NN)` (`WS_PORT_BASE`); antes de crearlo se comprueba que el puerto está libre. Los Monitores se arrancan por tandas de 5 (`STARTUP_BATCH`) esperando su autenticación, para no saturar Central y el Registry. Central da de alta los operarios `FO-01`..`FO-20` al arrancar (los existentes conservan sus datos) y las estaciones al autenticarse sus Monitores.
+- **Ubicaciones y ciudades** (`deploy/estaciones.conf`, sin secretos): una línea por estación `WS-NN | Ubicación | Ciudad`. El PC 2 usa la ubicación al arrancar cada Monitor; el PC 1 genera con la ciudad `WM_W/ciudades_despliegue.json` (WS-01..WS-N, no versionado), que WM_W relee en caliente. La ciudad de una estación también se puede cambiar en ejecución desde el menú de WM_W (`c WS-05 Valencia`); un `up` posterior conserva ese cambio (`pc1 cities --reset` vuelve a `estaciones.conf`). Para otra configuración sin tocar el fichero versionado, cópielo a `deploy/estaciones.local.conf`.
+- **Límite de OpenWeather**: el plan gratuito admite 60 consultas/min y WM_W hace una consulta por ciudad **distinta** cada 4 s (15/min por ciudad, compartida por todas las estaciones de esa ciudad). Por eso las 20 estaciones se reparten entre 3 ciudades (Madrid, Sevilla y Valencia): como máximo 45 consultas/min, con margen. 4 ciudades distintas quedarían justo en el límite (60/min, sin margen) y más de 4 lo superan; el script y WM_W lo avisan.
+- **Configuración** (`deploy/lab.conf`, sin secretos): IPs y puertos de AWS, huellas SHA-256 autorizadas de los certificados, cantidades por defecto y máximas, `WS_PORT_BASE` y fichero de estaciones. Para cambios locales cree `deploy/lab.local.conf` (no versionado) con solo las variables a sustituir; así un `git pull` nunca pisa la configuración local (el script avisa si `lab.conf` o `estaciones.conf` tienen cambios sin versionar). Un `lab.local.conf` antiguo con listas fijas (`FO_IDS`, `WS_IDS`, `WS_PORTS`, `WS_LOCS`) se sigue respetando; en ese caso no se usan `--fo`/`--ws`.
 - **Certificados**: `setup pc2` obtiene `central_cert.pem` y `registry_cert.pem` del propio servicio TLS (Central :5000, Registry :5500) y **solo los guarda si su huella SHA-256 coincide con la autorizada** en `lab.conf` y su SAN incluye la IP de AWS (fijación de certificado). No se desactiva ninguna validación TLS. Si ya existe un certificado distinto no se sustituye sin `--replace-certs`.
 - **Secretos** (solo PC 1): se piden sin mostrarlos (`read -s`) y se guardan en `.env` y `WM_W/api_key.txt` con permisos 600 (no versionados). Si ya existen no se vuelven a pedir; un `.env` existente sin el token no se modifica sin confirmación. También se pueden pasar por entorno (`WM_WEATHER_TOKEN`, `OPENWEATHER_API_KEY`). `WM_WEATHER_TOKEN` debe ser el mismo que el `.env` de AWS.
 - **Comprobación previa** (`check`, automática en `up`): certificados autorizados, TLS de Central validado, Registry por HTTPS validado, `GET /api/status` de API_Central y metadatos reales de Kafka (el broker debe anunciar `KAFKA_BOOTSTRAP`). Si algo falla no se arranca nada.
-- **Sin duplicados**: cada componente tiene un contenedor con nombre fijo (`wm_wm_w`, `wm_fo01`, `wm_ws01_m`, `wm_ws01_e`...). `up`/`start` no hace nada si ya está en marcha, lo reanuda (`docker start`) si está detenido y solo lo crea si no existe.
+- **Sin duplicados**: cada componente tiene un contenedor con nombre fijo (`wm_wm_w`, `wm_fo01`, `wm_ws01_m`, `wm_ws01_e`...). `up`/`start` no hace nada si ya está en marcha, lo reanuda (`docker start`) si está detenido y solo lo crea si no existe. La cantidad usada en cada PC se guarda en `data/lab_state/`.
 - **Persistencia**: `data/certs`, `data/credentials` (credenciales de las WS) y `data/engine_state` sobreviven a `stop`, `down` y reinicios; `down` elimina los contenedores pero nunca `data/`. Los contenedores del laboratorio no se relanzan solos tras reiniciar el PC: ejecute `./deploy/lab.sh pc1|pc2 up`.
 - `docker attach` no repite la salida anterior, así que `lab.sh attach` envía al componente la señal `SIGWINCH` tras conectarse y este vuelve a mostrar su menú (y su prompt); si usa `docker attach` directamente, puede pulsar Intro o ejecutar `docker kill --signal=WINCH <contenedor>` para verlo.
 
@@ -430,6 +443,7 @@ Pruebas de API_Central, WM_W y el Front (HTTP, Registry HTTPS y Node.js reales; 
 ```bash
 python test_api_central.py
 python test_front_proxy.py
+python test_front_events.py # colores del Front: incidencias en rojo, avisos en ámbar, recuperaciones en verde
 python test_audit.py
 python test_weather.py      # OpenWeather simulado; con OPENWEATHER_API_KEY definida añade una consulta real
 ```
@@ -438,6 +452,8 @@ Las pruebas del canal TLS entre Central y los Monitores están en `test_tls_cent
 
 ```bash
 python test_tls_central.py
+python test_tls_handshake_dos.py     # conexiones TCP que no completan TLS no bloquean Registry (5500) ni Central (5000)
+python test_lab_scaling.py           # despliegue de 1 a 20 FO/WS (plan, IDs, puertos, ciudades); con WM_LAB_DOCKER_TEST=1, 1->7->20 reales en Docker aislado
 python test_credential_recovery.py   # tokens caducados, REVOKED/INVALID/REGISTRY_UNAVAILABLE, reinicio del Monitor y BAD_KEY
 python test_phase3_fixes.py          # canal cifrado en fallo, auditoría limitada, consumo por tiempo real y API_Central independiente
 python test_weather_fixes.py         # ciudades retiradas, límite de consultas, caída de WM_W, mensajes y fallos intermitentes
