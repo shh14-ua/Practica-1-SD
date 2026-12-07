@@ -259,6 +259,87 @@ Componentes: PC 1 → `wm-w`, `fo01`..`fo20`; PC 2 → `ws01-m`, `ws01-e` .. `ws
 - **Persistencia**: `data/certs`, `data/credentials` (credenciales de las WS) y `data/engine_state` sobreviven a `stop`, `down` y reinicios; `down` elimina los contenedores pero nunca `data/`. Los contenedores del laboratorio no se relanzan solos tras reiniciar el PC: ejecute `./deploy/lab.sh pc1|pc2 up`.
 - `docker attach` no repite la salida anterior, así que `lab.sh attach` envía al componente la señal `SIGWINCH` tras conectarse y este vuelve a mostrar su menú (y su prompt); si usa `docker attach` directamente, puede pulsar Intro o ejecutar `docker kill --signal=WINCH <contenedor>` para verlo.
 
+### Cambiar de PC sin perder las credenciales de las WS (`lab.sh creds`)
+
+Cada estación tiene una credencial emitida por WM_Registry, guardada solo en el PC que ejecuta su Monitor (`data/credentials/`). Registry exige esa credencial para renovarla o volver a registrar la estación, así que en un PC nuevo sin ella el Monitor no puede autenticarse. La solución es llevar una **copia cifrada** de un PC a otro (por ejemplo, por Google Drive), sin cambiar la autenticación de Registry y sin bajas administrativas.
+
+**Al terminar una clase** (en el PC de las estaciones):
+```bash
+./deploy/lab.sh pc2 stop          # 1. detener los Monitores (así no renuevan credenciales durante la copia)
+./deploy/lab.sh creds backup      # 2. copia cifrada de TODAS las credenciales (pide la contraseña dos veces)
+```
+Al terminar, el script muestra la ruta del fichero, por ejemplo `~/wm_credenciales/wm_credenciales_20261210-131500.wmcred`.
+
+3. Suba ese fichero a vuestra carpeta privada de Google Drive.
+4. Borre de Drive las copias anteriores, para usar siempre la última.
+
+**Al llegar a clase o el día de la corrección** (en el PC de las estaciones, que puede ser otro distinto):
+
+1. Descargue de Google Drive el último `.wmcred` (queda en `~/Descargas`).
+2. Prepare el PC y despliegue las estaciones:
+   ```bash
+   git pull
+   ./deploy/lab.sh setup pc2          # solo la primera vez en ese PC
+   ./deploy/lab.sh pc2 up --ws 2      # o --ws 7, o las que pida el profesor
+   ```
+3. Si faltan credenciales, el propio `pc2 up` (o `setup pc2`) lo detecta y propone el `.wmcred` más reciente de `~/Descargas`.
+4. Pulse Intro para aceptarlo, o escriba otra ruta.
+5. Introduzca la contraseña. Se restauran las credenciales y arrancan las estaciones; no hace falta entrar en AWS.
+
+Ejemplo con 2 WS:
+```bash
+./deploy/lab.sh pc2 up --ws 2
+#   [lab] Faltan las credenciales de WS-01 WS-02 (... ya registradas en WM_Registry ...)
+#   [lab] Fichero .wmcred a restaurar [~/Descargas/wm_credenciales_20261210-131500.wmcred] (n = continuar sin restaurar):
+#   Contraseña de la copia:
+#       WS-01: restaurada
+#       WS-02: restaurada
+#       WS-07: restaurada (en reserva)       <- no se usa hoy, pero se conserva para la próxima copia
+```
+
+Ejemplo con 7 WS, con una copia que solo tiene WS-01, WS-02 y WS-07:
+```bash
+./deploy/lab.sh pc2 up --ws 7
+#   [lab] Sin credencial y libres en WM_Registry (se registrarán al arrancar): WS-03 WS-04 WS-05 WS-06
+#   (restaura WS-01, WS-02 y WS-07; WS-03..WS-06 se registran como estaciones nuevas)
+```
+
+Comandos útiles:
+
+| Orden | Efecto |
+|---|---|
+| `./deploy/lab.sh creds status --ws 7` | Qué estaciones tienen credencial, cuáles faltan y cuáles se registrarán como nuevas (y ofrece restaurar) |
+| `./deploy/lab.sh creds restore FICHERO [--solo WS-01,WS-07]` | Restauración manual; con `--solo`, el resto de estaciones de la copia queda en reserva |
+| `./deploy/lab.sh creds verify FICHERO` | Comprueba la copia y si cada credencial es la vigente, sin mostrar su contenido |
+| `./deploy/lab.sh creds backup /media/$USER/USB` | Copia en otra carpeta (por defecto `~/wm_credenciales`; nunca dentro del repositorio) |
+
+**Número de estaciones variable.**
+- La copia incluye todas las credenciales existentes, con cualquier ID (WS-01, WS-02 y WS-07, por ejemplo).
+- Las estaciones que no se arrancan en una sesión quedan **en reserva** (`data/credentials_reserva/`). Entran en la siguiente copia y se activan solas, sin contraseña, cuando se arrancan.
+- Las estaciones que no están en la copia ni registradas en Registry se registran normalmente al arrancar.
+
+**Credenciales más recientes.**
+- Registry acepta renovar una credencial caducada si es la vigente, así que una copia de otro día sirve.
+- Pero cada renovación (al caducar el token o con `k` tras una revocación) emite una credencial nueva e invalida la anterior.
+- Para no confundirlas, `backup` y `restore` preguntan a WM_Registry cuál es la vigente. Son consultas de solo lectura (`/api/verify`) por HTTPS, con el certificado fijado.
+- `restore` nunca sustituye una credencial vigente por una anterior. Si la de este PC ya no es la vigente y la de la copia sí, la sustituye y conserva la anterior como `.prev-FECHA`.
+- `backup` no guarda credenciales que ya no son vigentes. Indica qué hacer: restaurar antes la copia más reciente.
+- Si no se puede determinar cuál es la vigente (Registry no accesible, o ninguna lo es), **se detiene sin modificar nada** y muestra las opciones.
+
+**Seguridad.**
+- Cifrado autenticado: scrypt con sal aleatoria y Fernet (AES + HMAC-SHA256). Una contraseña errónea o una copia alterada se rechazan.
+- La contraseña la elegís vosotras. Se pide sin eco, no se guarda en ningún sitio y nunca va en argumentos, variables de entorno ni logs.
+- Las credenciales nunca se muestran.
+- Los ficheros restaurados quedan con permisos 0600 y la copia con 0600.
+- `*.wmcred` está en `.gitignore`, y el script se niega a guardar la copia dentro del repositorio.
+
+**Uso diario.**
+- Haga siempre la copia **al final** de cada clase, con los Monitores detenidos.
+- No ejecute la misma estación en dos PCs a la vez.
+- Use siempre la última copia de Drive.
+- Si se pierde la credencial vigente de una estación (sin copia válida), la única solución es la baja administrativa en WM_Registry, que siempre es manual.
+- La copia incluye también `data/engine_state/` (último número de secuencia de órdenes de cada Engine). No es imprescindible: está ligado a la clave de sesión, que cambia en cada autenticación.
+
 ---
 
 ## Despliegue manual y referencia de cada componente
@@ -454,6 +535,7 @@ Las pruebas del canal TLS entre Central y los Monitores están en `test_tls_cent
 python test_tls_central.py
 python test_tls_handshake_dos.py     # conexiones TCP que no completan TLS no bloquean Registry (5500) ni Central (5000)
 python test_lab_scaling.py           # despliegue de 1 a 20 FO/WS (plan, IDs, puertos, ciudades); con WM_LAB_DOCKER_TEST=1, 1->7->20 reales en Docker aislado
+python test_lab_creds.py             # copia cifrada de credenciales (lab.sh creds) con WM_Registry real: nº variable de WS, vigencia, reserva
 python test_credential_recovery.py   # tokens caducados, REVOKED/INVALID/REGISTRY_UNAVAILABLE, reinicio del Monitor y BAD_KEY
 python test_phase3_fixes.py          # canal cifrado en fallo, auditoría limitada, consumo por tiempo real y API_Central independiente
 python test_weather_fixes.py         # ciudades retiradas, límite de consultas, caída de WM_W, mensajes y fallos intermitentes

@@ -19,6 +19,12 @@
 #   ./deploy/lab.sh pc1 cities [--reset]              Regenera las ciudades de WM_W (en caliente, sin reiniciar)
 #   ./deploy/lab.sh logs <componente> [-n N] [-f]     Log de un componente
 #   ./deploy/lab.sh attach <componente>               Menú del componente (salir sin pararlo: Ctrl-P Ctrl-Q)
+#   ./deploy/lab.sh creds backup [DIR]               Copia CIFRADA de TODAS las credenciales de las WS para
+#        llevarla a otro PC (p. ej. por Google Drive). Exige los Monitores detenidos; pide una contraseña.
+#   ./deploy/lab.sh creds restore FICHERO [--solo WS-01,WS-07]   Restaura la copia (nunca sustituye una
+#        credencial vigente por una anterior). 'setup pc2' y 'pc2 up' la ofrecen solos si faltan credenciales.
+#   ./deploy/lab.sh creds verify FICHERO              Comprueba la copia sin mostrar su contenido
+#   ./deploy/lab.sh creds status [--ws N]             Qué estaciones tienen credencial (y ofrece restaurar)
 #
 # Componentes: PC 1 -> wm-w, fo01..fo20   PC 2 -> ws01-m, ws01-e ... ws20-m, ws20-e (ws05 = ws05-m y ws05-e)
 # Configuración: deploy/lab.conf y deploy/estaciones.conf (sin secretos) y, opcionales y no versionados,
@@ -315,6 +321,13 @@ cmd_setup() {
     helper fetch-cert central_cert.pem "$CENTRAL_HOST" "$CENTRAL_TLS_PORT" "$CENTRAL_CERT_SHA256" /certs $replace || rc=$?
     helper fetch-cert registry_cert.pem "$CENTRAL_HOST" "$REGISTRY_PORT" "$REGISTRY_CERT_SHA256" /certs $replace || rc=$?
     [ "$rc" -eq 0 ] || die "certificados no preparados (ver mensajes anteriores)."
+    local have
+    have="$(creds_run ro "" status --data /data --ws "$(seq -f 'WS-%02g' -s, 1 "$MAX_WS")" 2>/dev/null | grep -cE ' (OK|RESERVA)$' || true)"
+    if [ "${have:-0}" -eq 0 ]; then
+      creds_offer_restore "Este PC no tiene credenciales de estaciones (cambio de PC)" || true
+    else
+      say "Credenciales de estaciones en este PC: $have."
+    fi
   fi
   say "Preparación de $pc completada. Siguiente paso: ./deploy/lab.sh $pc up"
 }
@@ -659,6 +672,7 @@ cmd_up() {
     start_list wm-w $(for id in "${FO_LIST[@]}"; do short_of "$id"; done)
   else
     verify_certs >/dev/null || die "certificados ausentes o no autorizados: ejecute ./deploy/lab.sh setup pc2"
+    creds_preflight "${WS_LIST[@]}"
     say "Arrancando ${#WS_LIST[@]} estaciones (Monitores por tandas de $STARTUP_BATCH, cada Engine tras su Monitor)..."
     start_list $(for id in "${WS_LIST[@]}"; do echo "$(short_of "$id")-m"; echo "$(short_of "$id")-e"; done)
   fi
@@ -683,6 +697,8 @@ cmd_pc() {
       if [ "$action" = start ] || [ "$action" = restart ]; then
         ensure_image; load_stations
         [ "$pc" = pc2 ] && { verify_certs >/dev/null || die "certificados ausentes o no autorizados: ejecute ./deploy/lab.sh setup pc2"; }
+        # shellcheck disable=SC2046
+        [ "$pc" = pc2 ] && creds_preflight $(for c in $comps; do [[ "$c" == ws*-m ]] && [ -z "$(state_of "$c")" ] && id_of "${c%-m}"; done)
       fi
       [ "$action" = restart ] || [ "$action" = stop ] && for c in $comps; do stop_component "$c"; done
       if [ "$action" = down ]; then
@@ -769,10 +785,173 @@ cmd_terminals() {
   say "Abiertas $(grep -c . <<< "$comps") pestañas: $(echo $comps)"
 }
 
-usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^# =====/p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# ------------------------------------------------------------------------------
+# Copia cifrada de credenciales de las WS (cambio de PC): deploy/lab_creds.py dentro de la imagen.
+# La contraseña se pide por el terminal (nunca en argumentos, variables de entorno ni logs). Las únicas
+# consultas a WM_Registry son de solo lectura (lista de estaciones y verificación de credenciales).
+# ------------------------------------------------------------------------------
+CREDS_DEFAULT_DIR="${WM_CREDS_DIR:-$HOME/wm_credenciales}"
+
+creds_run() {  # $1 = datos ro|rw, $2 = montaje adicional "dir:/x[:ro]" o ""; resto = argumentos del ayudante
+  local data_mode="$1" extra="$2"; shift 2
+  local tty=-i mounts=(-v "$ROOT/deploy:/deploy:ro" -v "$ROOT/data:/data:$data_mode")
+  [ -t 0 ] && [ -t 1 ] && tty=-it
+  [ -n "$extra" ] && mounts+=(-v "$extra")
+  mkdir -p "$ROOT/data" 2>/dev/null || true
+  docker run --rm $tty --network host "${mounts[@]}" "$IMAGE" python /deploy/lab_creds.py "$@"
+}
+
+REGISTRY_ARGS=()
+registry_args() {  # consultas a Registry solo con su certificado autorizado (huella fijada en lab.conf)
+  REGISTRY_ARGS=()
+  if [ -f "$CERT_DIR/registry_cert.pem" ] && helper verify-cert /certs/registry_cert.pem "$REGISTRY_CERT_SHA256" "$CENTRAL_HOST" >/dev/null 2>&1; then
+    REGISTRY_ARGS=(--registry "https://$CENTRAL_HOST:$REGISTRY_PORT" --ca /data/certs/registry_cert.pem)
+  fi
+}
+
+inside_repo() {  # $1 = ruta absoluta; 0 si está dentro del repositorio (la copia nunca debe ir a GitHub)
+  case "$1/" in "$ROOT/"*) return 0 ;; esac
+  return 1
+}
+
+running_monitors() {  # WS-NN de los Monitores en marcha (separadas por comas)
+  docker ps --filter "label=wm.lab=1" --filter "status=running" --format '{{.Names}}' 2>/dev/null |
+    sed -n "s/^${LAB_PREFIX}_ws\([0-9][0-9]\)_m$/WS-\1/p" | paste -sd, -
+}
+
+latest_wmcred() {  # copia .wmcred más reciente en las carpetas habituales (descargas de Google Drive)
+  ls -t "$HOME"/Descargas/*.wmcred "$HOME"/Downloads/*.wmcred "$CREDS_DEFAULT_DIR"/*.wmcred 2>/dev/null | head -1
+}
+
+creds_restore_file() {  # $1 = fichero, $2.. = opciones para el ayudante (--solo, --sustituir)
+  local file="$1"; shift
+  [ -f "$file" ] || { say "ERROR: no existe el fichero $file"; return 1; }
+  local dir base; dir="$(cd "$(dirname "$file")" && pwd -P)"; base="$(basename "$file")"
+  registry_args
+  [ ${#REGISTRY_ARGS[@]} -gt 0 ] || say "AVISO: sin el certificado autorizado de WM_Registry no se puede comprobar qué credencial es la vigente (./deploy/lab.sh setup pc2)."
+  creds_run rw "$dir:/in:ro" restore --file "/in/$base" --data /data --en-marcha "$(running_monitors)" \
+    ${REGISTRY_ARGS[@]+"${REGISTRY_ARGS[@]}"} "$@"
+}
+
+creds_offer_restore() {  # $1 = texto del motivo; $2.. = opciones de restore. 0 si se restauró
+  local reason="$1" file def answer rc tries=0; shift
+  if ! [ -t 0 ]; then
+    say "AVISO: $reason. Restaure la copia con: ./deploy/lab.sh creds restore <fichero.wmcred>"
+    return 1
+  fi
+  say "$reason."
+  def="$(latest_wmcred)"
+  while :; do
+    if [ -n "$def" ]; then
+      read -r -e -p "[lab] Fichero .wmcred a restaurar [$def] (n = continuar sin restaurar): " answer || answer=n
+      file="${answer:-$def}"
+    else
+      read -r -e -p "[lab] Ruta del fichero .wmcred (p. ej. ~/Descargas/wm_credenciales_....wmcred; n = continuar sin restaurar): " answer || answer=n
+      file="$answer"
+    fi
+    case "$file" in n|N|no|NO|"") say "Se continúa sin restaurar credenciales."; return 1 ;; esac
+    file="${file/#\~/$HOME}"
+    rc=0; creds_restore_file "$file" "$@" || rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    [ "$rc" -eq 3 ] && die "restauración detenida (ver instrucciones anteriores); no se arranca nada."
+    [ "$rc" -eq 5 ] && die "cancelado."
+    tries=$((tries + 1)); [ "$tries" -ge 3 ] && die "no se pudo restaurar la copia."
+    def=""
+  done
+}
+
+creds_preflight() {  # antes de arrancar Monitores: $@ = WS-NN que se van a arrancar
+  [ $# -gt 0 ] || return 0
+  local ids line ws st registered=() free=() unknown=() activated=()
+  ids="$(IFS=,; echo "$*")"
+  registry_args
+  while read -r ws st; do
+    case "$st" in
+      ACTIVADA) activated+=("$ws") ;;
+      FALTA_REGISTRADA) registered+=("$ws") ;;
+      FALTA_LIBRE) free+=("$ws") ;;
+      FALTA_DESCONOCIDO) unknown+=("$ws") ;;
+    esac
+  done < <(creds_run rw "" status --data /data --ws "$ids" --activar-reserva ${REGISTRY_ARGS[@]+"${REGISTRY_ARGS[@]}"} 2>/dev/null)
+  [ ${#activated[@]} -gt 0 ] && say "Credenciales activadas desde la reserva local: ${activated[*]}"
+  [ ${#free[@]} -gt 0 ] && say "Sin credencial y libres en WM_Registry (se registrarán al arrancar): ${free[*]}"
+  local need=("${registered[@]}" "${unknown[@]}")
+  [ ${#need[@]} -gt 0 ] || return 0
+  local why="Faltan las credenciales de ${need[*]}"
+  [ ${#registered[@]} -gt 0 ] && why+=" (${registered[*]} ya registradas en WM_Registry: sin su credencial no podrán autenticarse)"
+  [ ${#unknown[@]} -gt 0 ] && why+=" (no se pudo consultar WM_Registry para ${unknown[*]})"
+  creds_offer_restore "$why" --solo "$ids" || true
+}
+
+cmd_creds() {
+  local action="${1:-}" target="" dir base out extra=() ws=""
+  shift || true
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --ws) [ $# -ge 2 ] || die "--ws necesita un número"; check_count "$2" "$MAX_WS" --ws; ws=$((10#$2)); shift 2 ;;
+      --solo|--sustituir) [ $# -ge 2 ] || die "$1 necesita una lista de estaciones (p. ej. WS-01,WS-07)"; extra+=("$1" "$2"); shift 2 ;;
+      --excluir-no-vigentes|--sin-comprobar) extra+=("$1"); shift ;;
+      -*) die "opción no reconocida: $1" ;;
+      *) [ -z "$target" ] || die "sobra el argumento '$1'"; target="$1"; shift ;;
+    esac
+  done
+  case "$action" in
+    backup|verify|restore|status) ;;
+    *) die "uso: ./deploy/lab.sh creds backup [DIR] | restore FICHERO [--solo WS-01,WS-07] | verify FICHERO | status [--ws N]" ;;
+  esac
+  need_docker creds "$action"
+  ensure_image
+  case "$action" in
+    status)
+      [ -n "$ws" ] || { load_counts pc2; ws="$WS_N"; }
+      say "Credenciales para WS-01..WS-$(printf %02d "$ws"):"
+      # shellcheck disable=SC2046
+      creds_preflight $(seq -f 'WS-%02g' 1 "$ws")
+      registry_args
+      creds_run ro "" status --data /data --ws "$(seq -f 'WS-%02g' -s, 1 "$ws")" ${REGISTRY_ARGS[@]+"${REGISTRY_ARGS[@]}"} |
+        sed -e 's/ OK$/: credencial lista/' -e 's/ RESERVA$/: en reserva/' -e 's/ FALTA_REGISTRADA$/: FALTA (registrada en WM_Registry)/' \
+            -e 's/ FALTA_LIBRE$/: sin credencial (se registrará al arrancar)/' -e 's/ FALTA_DESCONOCIDO$/: FALTA (WM_Registry no accesible)/' -e 's/^/    /' ;;
+    backup)
+      local running; running="$(running_monitors)"
+      [ -z "$running" ] || die "hay Monitores en marcha (${running}): podrían renovar su credencial durante la copia. Deténgalos con ./deploy/lab.sh pc2 stop y repita."
+      dir="${target:-$CREDS_DEFAULT_DIR}"
+      mkdir -p "$dir" || die "no se puede crear la carpeta de destino $dir"
+      dir="$(cd "$dir" && pwd -P)"
+      inside_repo "$dir" && die "la copia no puede guardarse dentro del repositorio ($dir): use una carpeta personal o un USB"
+      chmod 700 "$dir" 2>/dev/null || true
+      registry_args
+      if [ ${#REGISTRY_ARGS[@]} -eq 0 ] && [[ " ${extra[*]-} " != *" --sin-comprobar "* ]]; then
+        die "falta el certificado autorizado de WM_Registry para comprobar las credenciales: ./deploy/lab.sh setup pc2"
+      fi
+      out="wm_credenciales_$(date +%Y%m%d-%H%M%S).wmcred"
+      creds_run ro "$dir:/out" backup --data /data --out "/out/$out" --owner "$(id -u):$(id -g)" \
+        ${REGISTRY_ARGS[@]+"${REGISTRY_ARGS[@]}"} ${extra[@]+"${extra[@]}"} || exit $?
+      echo
+      say "================================================================================"
+      say " COPIA LISTA PARA SUBIR A GOOGLE DRIVE:"
+      say "   $dir/$out"
+      say " Súbala manualmente y borre de Drive las copias anteriores para no confundirlas."
+      say " La contraseña no se guarda en ningún sitio: sin ella la copia no se puede restaurar."
+      say "================================================================================" ;;
+    verify|restore)
+      [ -n "$target" ] || die "indique el fichero de la copia: ./deploy/lab.sh creds $action FICHERO"
+      [ -f "$target" ] || die "no existe el fichero $target"
+      if [ "$action" = verify ]; then
+        dir="$(cd "$(dirname "$target")" && pwd -P)"; base="$(basename "$target")"
+        registry_args
+        creds_run ro "$dir:/in:ro" verify --file "/in/$base" --data /data ${REGISTRY_ARGS[@]+"${REGISTRY_ARGS[@]}"} || exit $?
+      else
+        creds_restore_file "$target" ${extra[@]+"${extra[@]}"} || exit $?
+        say "Credenciales listas. Siguiente paso: ./deploy/lab.sh pc2 up --ws N (N = estaciones de la sesión)"
+      fi ;;
+  esac
+}
 
 # ------------------------------------------------------------------------------
 case "${1:-}" in
+  creds)  shift; cmd_creds "$@" ;;
   setup)  shift; cmd_setup "$@" ;;
   check)  shift; cmd_check "$@" ;;
   pc1|pc2) cmd_pc "$@" ;;

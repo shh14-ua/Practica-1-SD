@@ -52,3 +52,7 @@ WM_WS/.engine_state/
 # Ciudades de WM_W generadas por deploy/lab.sh (a partir de deploy/estaciones.conf)
 WM_W/ciudades_despliegue.json
 deploy/estaciones.local.conf
+
+# Copias cifradas de credenciales de las WS (deploy/lab.sh creds): nunca al repositorio
+*.wmcred
+wm_credenciales/
