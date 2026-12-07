@@ -24,6 +24,7 @@ import ssl
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from datetime import datetime
 from typing import Dict, Any, List, Optional
@@ -2425,11 +2426,14 @@ class WMCentral:
                 return  # Silenciar logs HTTP en consola
 
             # ---------------- utilidades ----------------
-            def _send_json(self, code: int, obj):
+            def _send_json(self, code: int, obj, extra_headers: Optional[Dict[str, str]] = None):
                 body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Access-Control-Allow-Origin", "*")
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, str(hv))
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -2555,12 +2559,67 @@ class WMCentral:
                                 **central_self.weather_status
                             })
                         if res == "history" and len(parts) == 2:
+                            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                            paginated = ("page" in qs) or (qs.get("paginated", ["0"])[0] in ("1", "true", "yes"))
+
+                            def _parse_int(name: str, default: Optional[int]) -> Optional[int]:
+                                raw = (qs.get(name) or [None])[0]
+                                if raw is None or str(raw).strip() == "":
+                                    return default
+                                try:
+                                    return int(raw)
+                                except ValueError:
+                                    return default
+
                             with central_self._get_db() as db:
-                                rows = db.execute("""
-                                    SELECT id, ws_id, operator_id, start_time, end_time, total_vol, duration_sec, reason
-                                    FROM watering_history ORDER BY id DESC LIMIT 20
-                                """).fetchall()
-                            return self._send_json(200, [dict(r) for r in rows])
+                                total = int(db.execute("SELECT COUNT(*) FROM watering_history").fetchone()[0])
+                                if paginated:
+                                    raw_ps = (qs.get("page_size") or qs.get("limit") or ["25"])[0]
+                                    if str(raw_ps).strip().lower() == "all":
+                                        page_size = max(1, total)
+                                        page = 1
+                                        total_pages = 1
+                                        rows = db.execute("""
+                                            SELECT id, ws_id, operator_id, start_time, end_time, total_vol, duration_sec, reason
+                                            FROM watering_history ORDER BY id DESC
+                                        """).fetchall()
+                                    else:
+                                        page_size = _parse_int("page_size", None)
+                                        if page_size is None:
+                                            page_size = _parse_int("limit", 25) or 25
+                                        page_size = max(1, min(page_size, 500))
+                                        total_pages = max(1, (total + page_size - 1) // page_size)
+                                        page = max(1, min(_parse_int("page", 1) or 1, total_pages))
+                                        offset = (page - 1) * page_size
+                                        rows = db.execute("""
+                                            SELECT id, ws_id, operator_id, start_time, end_time, total_vol, duration_sec, reason
+                                            FROM watering_history ORDER BY id DESC LIMIT ? OFFSET ?
+                                        """, (page_size, offset)).fetchall()
+                                    return self._send_json(200, {
+                                        "items": [dict(r) for r in rows],
+                                        "total": total,
+                                        "page": page,
+                                        "page_size": page_size,
+                                        "total_pages": total_pages,
+                                        "has_prev": page > 1,
+                                        "has_next": page < total_pages,
+                                    }, extra_headers={"X-Total-Count": str(total)})
+
+                                # Formato lista (compatible con clientes existentes), sin recortar a 20 por defecto
+                                lim = _parse_int("limit", None)
+                                off = max(0, _parse_int("offset", 0) or 0)
+                                if lim is not None and lim > 0:
+                                    rows = db.execute("""
+                                        SELECT id, ws_id, operator_id, start_time, end_time, total_vol, duration_sec, reason
+                                        FROM watering_history ORDER BY id DESC LIMIT ? OFFSET ?
+                                    """, (lim, off)).fetchall()
+                                else:
+                                    rows = db.execute("""
+                                        SELECT id, ws_id, operator_id, start_time, end_time, total_vol, duration_sec, reason
+                                        FROM watering_history ORDER BY id DESC
+                                    """).fetchall()
+                            return self._send_json(200, [dict(r) for r in rows],
+                                                   extra_headers={"X-Total-Count": str(total)})
                     return self._send_json(404, {"status": "not_found", "msg": "Recurso no encontrado"})
                 except Exception as exc:
                     self._audit_api_error("GET", exc)
@@ -2814,8 +2873,17 @@ class WMCentral:
                 self.register_station(ws_id, loc)
             elif cmd == "h":
                 with self._get_db() as db:
-                    rows = db.execute("SELECT * FROM watering_history ORDER BY id DESC LIMIT 10").fetchall()
-                    print(f"\n{COLOR_BOLD}ÚLTIMOS RIEGOS REGISTRADOS EN BD:{COLOR_RESET}")
+                    total_h = int(db.execute("SELECT COUNT(*) FROM watering_history").fetchone()[0])
+                    arg = parts[1].lower() if len(parts) >= 2 else "10"
+                    if arg == "all":
+                        rows = db.execute("SELECT * FROM watering_history ORDER BY id DESC").fetchall()
+                    else:
+                        try:
+                            lim = max(1, int(arg))
+                        except ValueError:
+                            lim = 10
+                        rows = db.execute("SELECT * FROM watering_history ORDER BY id DESC LIMIT ?", (lim,)).fetchall()
+                    print(f"\n{COLOR_BOLD}RIEGOS REGISTRADOS EN BD (mostrando {len(rows)} de {total_h}, más recientes primero):{COLOR_RESET}")
                     for r in rows:
                         print(f" ID:{r['id']} | WS:{r['ws_id']} | Op:{r['operator_id']} | "
                               f"{r['total_vol']:.2f}L en {r['duration_sec']}s ({r['reason']})")

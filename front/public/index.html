@@ -568,6 +568,44 @@
      la tabla esté al final de la página y se refresque cada 1,5 s */
   #auditTableScroll { max-height: 560px; overflow-y: auto; overflow-anchor: none; }
   #auditTableScroll thead th { position: sticky; top: 0; z-index: 1; }
+  #historyTableScroll { max-height: 560px; overflow-y: auto; overflow-anchor: none; }
+  #historyTableScroll thead th { position: sticky; top: 0; z-index: 1; }
+  .history-pagination {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 12px;
+    font-size: 0.84rem;
+    color: var(--text-muted);
+  }
+  .history-pagination-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .history-page-select {
+    background: #090d16;
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
+    padding: 5px 8px;
+    border-radius: 6px;
+    font-size: 0.8rem;
+  }
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .loc-meta-row {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    margin-top: 3px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
   table {
     width: 100%;
     border-collapse: collapse;
@@ -870,6 +908,10 @@
               <span class="sensor-val" id="detail-security">—</span>
             </div>
             <div class="sensor-row">
+              <span>Ciudad clima (WM_W):</span>
+              <span class="sensor-val" id="detail-weather-city">Sin asignar en WM_W</span>
+            </div>
+            <div class="sensor-row">
               <span>Meteorología (WM_W):</span>
               <span class="sensor-val" id="detail-weather">Sin datos</span>
             </div>
@@ -928,7 +970,8 @@
           <thead>
             <tr>
               <th>ID</th>
-              <th>Ubicación</th>
+              <th>Ubicación física (WS)</th>
+              <th>Ciudad clima (WM_W)</th>
               <th>Registro (WM_Registry)</th>
               <th>Activación / Estado</th>
               <th>Token / Clave Simétrica</th>
@@ -939,7 +982,7 @@
             </tr>
           </thead>
           <tbody id="stationsTableBody">
-            <tr><td colspan="9" style="text-align: center; color: var(--text-muted);">Cargando estaciones...</td></tr>
+            <tr><td colspan="10" style="text-align: center; color: var(--text-muted);">Cargando estaciones...</td></tr>
           </tbody>
         </table>
       </div>
@@ -955,7 +998,7 @@
             <thead>
               <tr>
                 <th>Estación WS</th>
-                <th>Ubicación</th>
+                <th>Ubicación física (WS)</th>
                 <th>Operario FO</th>
                 <th>Caudal Actual</th>
                 <th>Volumen</th>
@@ -1173,10 +1216,28 @@
     <div class="panel-card">
       <div class="panel-title">
         <span>📜 Historial de Riegos en Base de Datos SQLite (Tabla 'watering_history')</span>
-        <button class="btn btn-refresh btn-sm" onclick="fetchHistory()">🔄 Actualizar</button>
+        <button class="btn btn-refresh btn-sm" onclick="fetchHistory(true)">🔄 Actualizar</button>
       </div>
 
-      <div class="table-container">
+      <div class="history-pagination">
+        <span id="historySummary">Cargando historial persistente...</span>
+        <div class="history-pagination-controls">
+          <label for="historyPageSize" style="font-size:0.8rem;">Por página:</label>
+          <select id="historyPageSize" class="history-page-select" onchange="historyChangePageSize(this.value)">
+            <option value="25" selected>25</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+            <option value="250">250</option>
+          </select>
+          <button id="btnHistFirst" class="btn btn-refresh btn-sm" onclick="historyGoPage(1)" disabled>⏮ Primera</button>
+          <button id="btnHistPrev" class="btn btn-refresh btn-sm" onclick="historyGoPage(historyPage - 1)" disabled>◀ Anterior</button>
+          <span id="historyPageLabel" class="font-mono" style="font-size:0.82rem; padding: 0 6px;">Página 1 / 1</span>
+          <button id="btnHistNext" class="btn btn-refresh btn-sm" onclick="historyGoPage(historyPage + 1)" disabled>Siguiente ▶</button>
+          <button id="btnHistLast" class="btn btn-refresh btn-sm" onclick="historyGoPage(historyTotalPages)" disabled>Última ⏭</button>
+        </div>
+      </div>
+
+      <div class="table-container" id="historyTableScroll">
         <table>
           <thead>
             <tr>
@@ -1423,7 +1484,7 @@ function switchTab(tabId) {
   const btn = Array.from(document.querySelectorAll('.tab-btn')).find(b => (b.getAttribute('onclick') || '').includes(tabId));
   if (btn) btn.classList.add('active');
 
-  if (tabId === 'tab-hist') fetchHistory();
+  if (tabId === 'tab-hist') fetchHistory(true);
   if (tabId === 'tab-ops') fetchOperators();
   if (tabId === 'tab-audit') fetchAuditLog();
 }
@@ -1543,6 +1604,19 @@ function actionRevokeKeys(wsId = null) {
   sendAction('revoke_keys', wsId || currentSelectedWs);
 }
 
+// Obtiene la ciudad meteorológica consultada por WM_W (OpenWeather), sin sustituirla nunca por
+// la ubicación física (--loc) de la estación.
+function getWeatherDataForStation(st) {
+  if (!st) return null;
+  return st.weather_alert || st.weather_info || currentWeatherAlerts[st.id] || currentWeatherStatus[st.id] || lastKnownWeather[st.id] || null;
+}
+
+function getWeatherCity(st) {
+  const wData = getWeatherDataForStation(st);
+  const rawCity = wData && wData.city ? String(wData.city).trim() : '';
+  return rawCity;
+}
+
 // =========================================================================
 // RENDERIZADO: BANNERS GLOBALES DE INCIDENCIAS (visibles en cualquier tab)
 // =========================================================================
@@ -1578,7 +1652,7 @@ function renderGlobalBanners() {
   const alertEntries = Object.entries(currentWeatherAlerts);
   if (alertEntries.length > 0) {
     const summary = alertEntries.map(([wsId, w]) =>
-      `${weatherIconFor(w)} ${escapeHtml(wsId)} (${escapeHtml(w.city)}: ${Number(w.temp).toFixed(1)}ºC — ${escapeHtml(w.reason)})`
+      `${weatherIconFor(w)} ${escapeHtml(wsId)} [Ciudad WM_W: ${escapeHtml(w.city)}]: ${Number(w.temp).toFixed(1)}ºC — ${escapeHtml(w.reason)}`
     ).join(' · ');
     banners.push(
       `<div class="banner-item banner-info">` +
@@ -1616,6 +1690,7 @@ function renderMap() {
     const hasChannelErr = Boolean(s.channel_error);
     const hasWeatherAlert = Boolean(s.weather_alert);
     const isRevoked = Boolean(s.keys_revoked);
+    const weatherCity = getWeatherCity(s);
 
     let color = "#64748b"; // Desconectada
     if (isAvailable) color = "#22c55e";
@@ -1649,8 +1724,11 @@ function renderMap() {
     if (hasChannelErr) icons += ' 🔐';
     else if (isRevoked) icons += ' 🚫';
 
+    const tooltip = `${s.id} · Ubicación física: ${s.location || 'Sin datos'} · Ciudad WM_W: ${weatherCity || 'Sin asignar'}`;
+
     html += `
       <g class="station-node" onclick="selectStation('${escapeHtml(s.id)}')">
+        <title>${escapeHtml(tooltip)}</title>
         ${ripples}
         ${channelRing}
         ${selectHalo}
@@ -1719,7 +1797,9 @@ function renderDetails() {
   }
 
   document.getElementById('detail-id').innerText = s.id;
-  document.getElementById('detail-loc').innerText = s.location ? `📍 Ubicación real: ${s.location}` : "📍 Ubicación real: sin datos";
+  document.getElementById('detail-loc').innerText = s.location
+    ? `📍 Ubicación física (--loc): ${s.location}`
+    : "📍 Ubicación física (--loc): sin datos";
   document.getElementById('detail-flow').innerText = Number(s.flow || 0).toFixed(1);
   document.getElementById('detail-vol').innerText = Number(s.vol || 0).toFixed(1);
   document.getElementById('detail-op').innerText = s.operator
@@ -1737,7 +1817,7 @@ function renderDetails() {
     alertRows.push(`<div class="alert-pill" style="margin-top:0;">🔐 Canal cifrado: mensajes no comprensibles desde las ${escapeHtml(s.channel_error.since)} (${Number(s.channel_error.count)} tramas)</div>`);
   }
   if (s.weather_alert) {
-    alertRows.push(`<div class="alert-pill" style="margin-top:0;">${weatherIconFor(s.weather_alert)} Alerta Clima (${escapeHtml(s.weather_alert.city)}): ${escapeHtml(s.weather_alert.reason)}</div>`);
+    alertRows.push(`<div class="alert-pill" style="margin-top:0;">${weatherIconFor(s.weather_alert)} Alerta Clima [Ciudad WM_W: ${escapeHtml(s.weather_alert.city)}]: ${escapeHtml(s.weather_alert.reason)}</div>`);
   }
   if (s.keys_revoked) {
     alertRows.push(`<div class="warn-pill" style="margin-top:0;">🚫 Claves revocadas: pendiente de re-autenticación (opción k del Monitor)</div>`);
@@ -1790,14 +1870,21 @@ function renderDetails() {
     secEl.innerHTML = `<span class="key-badge reg-pending">⚪ Sin Token</span>`;
   }
 
-  // Clima de la estación (Release 2)
+  // Ciudad meteorológica y lectura de WM_W (separadas de la ubicación física --loc)
+  const wCityEl = document.getElementById('detail-weather-city');
   const wEl = document.getElementById('detail-weather');
-  const wInfo = s.weather_alert || s.weather_info || currentWeatherAlerts[s.id] || lastKnownWeather[s.id];
+  const wInfo = getWeatherDataForStation(s);
+  const wCity = getWeatherCity(s);
+  if (wCityEl) {
+    wCityEl.innerHTML = wCity
+      ? `<span style="color: var(--accent);">🌍 ${escapeHtml(wCity)}</span>`
+      : `<span style="color: var(--text-muted);">Sin asignar en WM_W</span>`;
+  }
   if (wInfo && typeof wInfo.temp === 'number' && !isNaN(wInfo.temp)) {
     const color = s.weather_alert ? '#fca5a5' : '#86efac';
-    wEl.innerHTML = `<span style="color:${color};">${escapeHtml(wInfo.city || s.location)}: ${wInfo.temp.toFixed(1)}ºC (${escapeHtml(wInfo.condition || 'OK')})</span>`;
+    wEl.innerHTML = `<span style="color:${color};">${wInfo.temp.toFixed(1)}ºC (${escapeHtml(wInfo.condition || 'OK')})</span>`;
   } else {
-    wEl.innerText = "Sin datos recientes";
+    wEl.innerHTML = `<span style="color: var(--text-muted);">Sin datos de WM_W</span>`;
   }
 }
 
@@ -1809,7 +1896,7 @@ function renderStationsTable() {
   if (!tbody) return;
 
   if (allStations.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--text-muted);">No hay estaciones registradas</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="10" style="text-align: center; color: var(--text-muted);">No hay estaciones registradas</td></tr>`;
     return;
   }
 
@@ -1842,9 +1929,17 @@ function renderStationsTable() {
           ? `<span class="key-badge key-active">🔑 Clave Activa (AES)</span>`
           : `<span class="key-badge key-revoked">⚪ Sin Token / Pendiente Auth</span>`);
 
-    const alertBadge = s.weather_alert
-      ? `<div><span class="alert-pill">${weatherIconFor(s.weather_alert)} Alerta Clima: ${escapeHtml(s.weather_alert.reason)}</span></div>`
+    const wData = getWeatherDataForStation(s);
+    const wCity = getWeatherCity(s);
+    const wTempHtml = (wData && typeof wData.temp === 'number' && !isNaN(wData.temp))
+      ? `<div style="font-size: 0.76rem; color: ${s.weather_alert ? '#fca5a5' : 'var(--text-muted)'}; margin-top: 2px;">${wData.temp.toFixed(1)}ºC · ${escapeHtml(wData.condition || 'OK')}</div>`
       : '';
+    const alertBadge = s.weather_alert
+      ? `<div><span class="alert-pill">${weatherIconFor(s.weather_alert)} Alerta: ${escapeHtml(s.weather_alert.reason)}</span></div>`
+      : '';
+    const weatherCellHtml = wCity
+      ? `<div><strong style="color: var(--accent);">🌍 ${escapeHtml(wCity)}</strong></div>${wTempHtml}${alertBadge}`
+      : `<span style="color: var(--text-muted); font-size: 0.82rem;">Sin asignar en WM_W</span>${alertBadge}`;
 
     const channelBadge = s.channel_error
       ? `<div><span class="alert-pill">🔐 Mensajes no comprensibles desde las ${escapeHtml(s.channel_error.since)}</span></div>`
@@ -1855,7 +1950,8 @@ function renderStationsTable() {
     return `
       <tr style="cursor:pointer; ${isSelected ? 'background: rgba(56, 189, 248, 0.09);' : ''}" onclick="selectStation('${escapeHtml(s.id)}')">
         <td class="font-mono"><strong>${escapeHtml(s.id)}</strong></td>
-        <td>${escapeHtml(s.location)} ${alertBadge}</td>
+        <td>📍 ${escapeHtml(s.location || 'Sin datos')}</td>
+        <td>${weatherCellHtml}</td>
         <td>${regBadge}</td>
         <td>
           <span class="status-badge ${getBadgeClass(s.status)}">${escapeHtml(s.status)}</span>
@@ -1998,7 +2094,7 @@ function renderWeatherPanel(stations, weatherAlerts, weatherErrors, weatherFeed,
   const statTotal = document.getElementById('statTotal');
   if (statTotal) statTotal.innerText = stations.length;
 
-  // Tarjetas por estación
+  // Tarjetas por estación (separando explícitamente ubicación física --loc y ciudad OpenWeather WM_W)
   const weatherGrid = document.getElementById('weatherGrid');
   if (weatherGrid) {
     if (stations.length === 0) {
@@ -2006,25 +2102,32 @@ function renderWeatherPanel(stations, weatherAlerts, weatherErrors, weatherFeed,
     } else {
       weatherGrid.innerHTML = stations.map(s => {
         const wInfo = weatherAlerts[s.id];
-        const known = wInfo || s.weather_info || lastKnownWeather[s.id];
+        const known = getWeatherDataForStation(s);
+        const wCity = getWeatherCity(s);
         const hasAlert = Boolean(wInfo);
-        const tempStr = (known && typeof known.temp === 'number' && !isNaN(known.temp))
-          ? `${known.temp.toFixed(1)} ºC`
-          : 'Clima OK (≥ 0ºC)';
-        const condStr = known && known.condition ? known.condition : 'Sin precipitaciones';
-        const cityStr = known && known.city ? known.city : s.location;
+        const hasReading = Boolean(known && typeof known.temp === 'number' && !isNaN(known.temp));
+        const tempStr = hasReading ? `${known.temp.toFixed(1)} ºC` : 'Sin datos de WM_W';
+        const condStr = hasReading && known.condition ? known.condition : 'Sin lectura meteorológica';
+        const cityHtml = wCity
+          ? `<span style="color: var(--accent); font-weight: 700;">${escapeHtml(wCity)}</span>`
+          : `<span style="color: var(--text-muted);">Sin asignar en WM_W</span>`;
+        const footerHtml = hasAlert
+          ? `<div class="alert-pill">${weatherIconFor(wInfo)} ALERTA WM_W: ${escapeHtml(wInfo.reason)}</div>`
+          : (hasReading
+              ? `<div style="color: var(--color-available); font-size: 0.78rem; margin-top: 6px; font-weight: 600;">✓ Clima favorable para riego</div>`
+              : `<div style="color: var(--text-muted); font-size: 0.78rem; margin-top: 6px;">⚪ Sin consulta activa de WM_W</div>`);
 
         return `
           <div class="weather-card ${hasAlert ? 'has-alert' : ''}" onclick="focusStationOnMap('${escapeHtml(s.id)}')">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
-              <strong style="color: var(--accent);">${escapeHtml(s.id)} — ${escapeHtml(cityStr)}</strong>
+            <div style="display:flex; justify-content:space-between; align-items:center; gap: 6px;">
+              <strong style="color: var(--accent);">${escapeHtml(s.id)}</strong>
               <span class="status-badge ${getBadgeClass(s.status)}" style="font-size:0.65rem; padding:2px 7px;">${escapeHtml(s.status)}</span>
             </div>
-            <div style="font-size: 1.45rem; font-weight: 800; margin: 6px 0;">${escapeHtml(tempStr)}</div>
-            <div style="color: var(--text-muted); font-size: 0.84rem;">Condición: ${escapeHtml(condStr)}</div>
-            ${hasAlert
-              ? `<div class="alert-pill">${weatherIconFor(wInfo)} ALERTA WM_W: ${escapeHtml(wInfo.reason)}</div>`
-              : `<div style="color: var(--color-available); font-size: 0.78rem; margin-top: 6px; font-weight: 600;">✓ Clima favorable para riego</div>`}
+            <div class="loc-meta-row"><span>📍 Ubicación (WS):</span> <strong style="color: var(--text-primary);">${escapeHtml(s.location || 'Sin datos')}</strong></div>
+            <div class="loc-meta-row"><span>🌍 Ciudad (WM_W):</span> ${cityHtml}</div>
+            <div style="font-size: ${hasReading ? '1.45rem' : '1.05rem'}; font-weight: 800; margin: 8px 0 4px; color: ${hasReading ? 'var(--text-primary)' : 'var(--text-muted)'};">${escapeHtml(tempStr)}</div>
+            <div style="color: var(--text-muted); font-size: 0.82rem;">Condición: ${escapeHtml(condStr)}</div>
+            ${footerHtml}
           </div>
         `;
       }).join('');
@@ -2140,7 +2243,7 @@ function renderErrorsAndLogs(stations, weatherErrors, weatherFeed, logs) {
     }
   }
 
-  // Feed de eventos de la vista mapa (Práctica 1)
+  // Feed de eventos de la vista mapa (Práctica 1) — más recientes arriba
   const feed = document.getElementById('events-feed');
   if (feed) {
     if (logs.length === 0) {
@@ -2160,18 +2263,16 @@ function renderErrorsAndLogs(stations, weatherErrors, weatherFeed, logs) {
     }
   }
 
-  // Consola de la vista de tabla (Práctica 1)
+  // Consola de la vista de tabla (Práctica 1) — unificada: más recientes arriba, más antiguos abajo
   const logBox = document.getElementById('logBox');
   if (logBox && logs.length > 0) {
-    // Antes se forzaba aquí scrollTop = scrollHeight en cada refresco (cada 1,5 s): el usuario no
-    // podía leer eventos anteriores. Ahora solo se baja al final si ya estaba al final.
-    renderKeepingScroll(logBox, logs.map(l => {
+    renderKeepingScroll(logBox, logs.slice().reverse().map(l => {
       const timePart = l.time ? `<span class="log-time">[${escapeHtml(l.time)}]</span> ` : '';
       const wsPart = l.ws ? `<span class="log-ws">[${escapeHtml(l.ws)}]</span> ` : '';
       const rawMsg = l.message !== undefined ? l.message : (l.msg || '');
       const kindClass = EVENT_LOG_CLASS[classifyEvent(rawMsg)];
       return `<div class="log-line${kindClass ? ` ${kindClass}` : ''}">${timePart}${wsPart}${escapeHtml(rawMsg)}</div>`;
-    }).join(''), 'bottom');
+    }).join(''), 'top');
   }
 }
 
@@ -2446,18 +2547,93 @@ async function fetchStatus() {
   }
 }
 
-async function fetchHistory() {
+// Estado de paginación del historial de riegos (BD SQLite persistente)
+// El Front consulta siempre de forma paginada y solo refresca /api/history mientras la pestaña
+// de historial está abierta (igual que /api/audit), evitando consultas innecesarias.
+let historyPage = 1;
+let historyPageSize = 25;
+let historyTotal = 0;
+let historyTotalPages = 1;
+let historyFetchInFlight = false;
+
+function updateHistoryPaginationUI(shownCount) {
+  const summaryEl = document.getElementById('historySummary');
+  const pageLabel = document.getElementById('historyPageLabel');
+  const btnFirst = document.getElementById('btnHistFirst');
+  const btnPrev = document.getElementById('btnHistPrev');
+  const btnNext = document.getElementById('btnHistNext');
+  const btnLast = document.getElementById('btnHistLast');
+
+  if (summaryEl) {
+    if (historyTotal === 0) {
+      summaryEl.innerText = '0 riegos archivados en BD SQLite';
+    } else {
+      const startIdx = (historyPage - 1) * historyPageSize + 1;
+      const endIdx = Math.min(historyTotal, startIdx + shownCount - 1);
+      summaryEl.innerText = `Mostrando ${startIdx}–${endIdx} de ${historyTotal} riegos archivados en BD (más recientes primero)`;
+    }
+  }
+  if (pageLabel) pageLabel.innerText = `Página ${historyPage} / ${historyTotalPages}`;
+  const hasPrev = historyPage > 1;
+  const hasNext = historyPage < historyTotalPages;
+  if (btnFirst) btnFirst.disabled = !hasPrev;
+  if (btnPrev) btnPrev.disabled = !hasPrev;
+  if (btnNext) btnNext.disabled = !hasNext;
+  if (btnLast) btnLast.disabled = !hasNext;
+}
+
+function historyGoPage(nextPage) {
+  const clamped = Math.max(1, Math.min(parseInt(nextPage, 10) || 1, historyTotalPages || 1));
+  historyPage = clamped;
+  const scroller = document.getElementById('historyTableScroll');
+  if (scroller) scroller.scrollTop = 0;
+  return fetchHistory(true);
+}
+
+function historyChangePageSize(val) {
+  const parsed = parseInt(val, 10);
+  historyPageSize = (!isNaN(parsed) && parsed > 0) ? Math.min(parsed, 500) : 25;
+  historyPage = 1;
+  const scroller = document.getElementById('historyTableScroll');
+  if (scroller) scroller.scrollTop = 0;
+  return fetchHistory(true);
+}
+
+async function fetchHistory(force = false) {
   const tbody = document.getElementById('historyTableBody');
+  const scrollBox = document.getElementById('historyTableScroll');
   if (!tbody) return;
+  if (!force && !isTabActive('tab-hist')) return;
+  if (historyFetchInFlight) return;
+  historyFetchInFlight = true;
   try {
-    const resp = await fetch(`${API_BASE}/api/history`);
+    const query = `page=${encodeURIComponent(historyPage)}&page_size=${encodeURIComponent(historyPageSize)}`;
+    const resp = await fetch(`${API_BASE}/api/history?${query}`);
     if (!resp.ok) return;
-    const history = await resp.json();
-    if (!Array.isArray(history) || history.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="8" style="text-align: center; color: var(--text-muted);">No hay riegos archivados aún.</td></tr>`;
+    const payload = await resp.json();
+
+    let items = [];
+    if (Array.isArray(payload)) {
+      // Compatibilidad con respuestas en formato lista
+      historyTotal = payload.length;
+      historyTotalPages = 1;
+      historyPage = 1;
+      items = payload;
+    } else if (payload && Array.isArray(payload.items)) {
+      items = payload.items;
+      historyTotal = Number(payload.total || 0);
+      historyPage = Number(payload.page || 1);
+      historyTotalPages = Math.max(1, Number(payload.total_pages || 1));
+    }
+
+    updateHistoryPaginationUI(items.length);
+
+    if (items.length === 0) {
+      renderKeepingScroll(scrollBox, `<tr><td colspan="8" style="text-align: center; color: var(--text-muted);">No hay riegos archivados aún.</td></tr>`, 'top', tbody);
       return;
     }
-    tbody.innerHTML = history.map(r => {
+
+    const rowsHtml = items.map(r => {
       const startFmt = r.start_time ? (String(r.start_time).split('T')[1] || r.start_time) : '—';
       const endFmt = r.end_time ? (String(r.end_time).split('T')[1] || r.end_time) : '—';
       const badgeCls = r.reason === 'TIME' ? 'badge-DISPONIBLE' : 'badge-FUGA';
@@ -2474,17 +2650,21 @@ async function fetchHistory() {
         </tr>
       `;
     }).join('');
+    renderKeepingScroll(scrollBox, rowsHtml, 'top', tbody);
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="8" style="text-align: center; color: #ef4444;">Error cargando historial de base de datos.</td></tr>`;
+    renderKeepingScroll(scrollBox, `<tr><td colspan="8" style="text-align: center; color: #ef4444;">Error cargando historial de base de datos.</td></tr>`, 'top', tbody);
+  } finally {
+    historyFetchInFlight = false;
   }
 }
 
-// Simulador interactivo de FO en navegador (recuperado de Práctica 1, adaptado a R2)
+// Simulador interactivo de FO en navegador (recuperado de Práctica 1, adaptado a R2; más recientes arriba)
 async function simRequestWatering() {
   const op = document.getElementById('sim-op').value;
   const ws = document.getElementById('sim-ws').value;
   const dur = parseInt(document.getElementById('sim-dur').value || '10', 10);
   const box = document.getElementById('sim-progress-box');
+  const prependLine = (lineHtml) => { box.innerHTML = lineHtml + box.innerHTML; };
 
   if (!ws) {
     box.innerHTML = `<span style="color:#ef4444;">No hay ninguna estación disponible en el selector.</span>`;
@@ -2497,20 +2677,20 @@ async function simRequestWatering() {
   if (!resp.ok) {
     let errDetail = `HTTP ${resp.status}`;
     try { errDetail = (await resp.clone().json()).msg || errDetail; } catch (e) {}
-    box.innerHTML += `<span style="color:#ef4444;">Solicitud denegada por CENTRAL: ${escapeHtml(errDetail)}</span><br>`;
+    prependLine(`<span style="color:#ef4444;">Solicitud denegada por CENTRAL: ${escapeHtml(errDetail)}</span><br>`);
     return;
   }
 
   setTimeout(() => {
-    box.innerHTML += `<span style="color:#4ade80;">[2/4] CENTRAL: Verificando operario, canal cifrado y disponibilidad de ${escapeHtml(ws)}...</span><br>`;
+    prependLine(`<span style="color:#4ade80;">[2/4] CENTRAL: Verificando operario, canal cifrado y disponibilidad de ${escapeHtml(ws)}...</span><br>`);
   }, 600);
 
   setTimeout(() => {
-    box.innerHTML += `<span style="color:#38bdf8;">[3/4] Riego en curso en ${escapeHtml(ws)}. Recibiendo telemetría continua...</span><br>`;
+    prependLine(`<span style="color:#38bdf8;">[3/4] Riego en curso en ${escapeHtml(ws)}. Recibiendo telemetría continua...</span><br>`);
   }, 1500);
 
   setTimeout(() => {
-    box.innerHTML += `<span style="color:#f59e0b; font-weight:bold;">[4/4] Servicio concluido: Resumen generado y guardado en SQLite.</span><br>`;
+    prependLine(`<span style="color:#f59e0b; font-weight:bold;">[4/4] Servicio concluido: Resumen generado y guardado en SQLite.</span><br>`);
     fetchHistory();
   }, (dur + 2) * 1000);
 
@@ -2520,7 +2700,6 @@ async function simRequestWatering() {
 // Intervalo de sondeo periódico
 fetchOperators();
 fetchStatus();
-fetchHistory();
 setInterval(fetchStatus, 1500);
 setInterval(fetchOperators, 5000);
 setInterval(fetchHistory, 5000);
