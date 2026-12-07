@@ -75,6 +75,10 @@ LOG_CASES = [
     ("Clima favorable, pero la estación sigue FUERA DE SERVICIO por bloqueo de CENTRAL", "", "warn"),
     ("Clima favorable, pero la estación no tiene clave vigente: sigue FUERA DE SERVICIO", "", "warn"),
     ("Engine operativo detectado; la estación se mantiene en FUERA DE SERVICIO hasta orden de activación", "", "warn"),
+    ("Engine operativo detectado; la estación se mantiene en FUERA DE SERVICIO hasta que se cancele la alerta "
+     "climática", "", "warn"),
+    ("Avería resuelta, pero sigue la alerta climática: la estación queda FUERA DE SERVICIO", "", "warn"),
+    ("Avería de fuga RESUELTA. Sigue FUERA DE SERVICIO por alerta climática.", "", "warn"),
     # --- Incidencias: fugas, averías, desconexiones, errores ---
     ("¡AVERÍA / FUGA DETECTADA! (Fuga de agua en la válvula)", "", "err"),
     ("Estación pasa a FUGA: Engine no responde", "", "err"),
@@ -85,6 +89,8 @@ LOG_CASES = [
     ("No puede pasar a DISPONIBLE: pasa a FUGA (Engine KO)", "", "err"),
     ("No puede mantenerse DISPONIBLE: pasa a FUGA (Engine KO)", "", "err"),
     ("Incidencia reportada (Fuga); se mantiene en FUERA DE SERVICIO por bloqueo de CENTRAL", "", "err"),
+    ("Incidencia reportada (Fuga); se mantiene en FUERA DE SERVICIO por alerta climática", "", "err"),
+    ("Clima favorable, pero la estación sigue en FUGA hasta que se resuelva la avería", "", "err"),
     ("Imposible conectar con WS-01. Mensajes no comprensibles (error de integridad o descifrado con "
      "clave simétrica). El fallo persiste.", "", "err"),
     ("Imposible acceder al clima. Conexión con OpenWeather no disponible (Madrid: TIMEOUT).", "", "err"),

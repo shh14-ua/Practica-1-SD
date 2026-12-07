@@ -81,6 +81,8 @@ class WSEngine:
         self.accumulated_vol = 0.0
         self.watering_start_time = 0.0
         self.duration_limit = 0
+        # Alerta climática recibida durante un riego: al terminar este, la estación pasa a BLOCKED
+        self.pending_weather_block = False
         self.session_id = 0
         self.watering_deadline = 0.0
         # Contabilidad del volumen por tiempo real (reloj monotónico): instante hasta el que ya se ha
@@ -672,15 +674,19 @@ class WSEngine:
                     elif cmd == "STOP":
                         reason = data.get("reason", "CENTRAL_STOP")
                         if reason == "WEATHER_ALERT":
-                            self.log("Aviso de alerta meteorológica: el riego finalizará con normalidad y la estación quedará fuera de servicio.")
-                            # Si está regando con duración programada, dejamos que concluya normalmente
-                            # y marcamos pending_weather_block para pasar a BLOCKED al terminar.
+                            # Un riego en curso (programado por un FO o manual) no se interrumpe: concluye
+                            # con normalidad (por tiempo o con 'f') y al terminar la estación pasa a BLOCKED.
                             with self.lock:
-                                if self.state == "WATERING" and self.duration_limit > 0:
-                                    self.pending_weather_block = True
-                                else:
-                                    self.pending_weather_block = False
-                            if not getattr(self, "pending_weather_block", False):
+                                watering = self.state == "WATERING"
+                                manual = watering and self.duration_limit <= 0
+                                self.pending_weather_block = watering
+                            if manual:
+                                self.log("Aviso de alerta meteorológica: el riego manual continúa; pulse f para "
+                                         "finalizarlo y la estación quedará fuera de servicio.")
+                            else:
+                                self.log("Aviso de alerta meteorológica: el riego finalizará con normalidad y la "
+                                         "estación quedará fuera de servicio.")
+                            if not watering:
                                 self.finish_watering("WEATHER_ALERT")
                                 with self.lock:
                                     self.state = "BLOCKED"

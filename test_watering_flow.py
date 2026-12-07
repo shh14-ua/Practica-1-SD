@@ -2342,6 +2342,177 @@ class WaterManagementFlowTests(unittest.TestCase):
         self.assertEqual(engine.state, "BLOCKED", "Tampoco riego manual en la estación")
         engine.running = monitor.running = central.running = False
 
+    # ------------------------------------------------------------------------------------------
+    # Riego manual con alerta climática y combinaciones de fuga + alerta
+    # ------------------------------------------------------------------------------------------
+    def _press_k(self, engine):
+        """Equivale a pulsar 'k' en el Engine (alterna avería KO / reparación OK)."""
+        with engine.lock:
+            engine.is_ko = not engine.is_ko
+            ko_now = engine.is_ko
+        if ko_now:
+            engine.finish_watering("LEAK")
+        else:
+            engine.trigger_flush_pending()
+
+    def _alert(self, central, on=True):
+        if on:
+            central.handle_weather_alert("WS-01", "Oslo", 5.0, "Rain", True, "Lluvia")
+        else:
+            central.handle_weather_alert("WS-01", "Oslo", 18.0, "Clear", False, "Normal")
+
+    def _both(self, central, engine, c_status, e_state, timeout=6):
+        return self._wait_until(lambda: central.stations["WS-01"]["status"] == c_status
+                                and engine.state == e_state, timeout)
+
+    def _assert_no_new_waterings(self, central, engine):
+        ok, _ = central.request_watering("FO-02", "WS-01", 3)
+        self.assertFalse(ok, "CENTRAL no autoriza riegos nuevos")
+        prev = engine.state
+        engine.start_watering("MANUAL", 0)
+        self.assertEqual(engine.state, prev, "El Engine no inicia un riego manual")
+
+    def _assert_fully_operational(self, central, engine):
+        self.assertTrue(self._both(central, engine, common.STATUS_AVAILABLE, "AVAILABLE"),
+                        f"Debe quedar DISPONIBLE (Central={central.stations['WS-01']['status']}, Engine={engine.state})")
+        ok, _ = central.request_watering("FO-01", "WS-01", 1)
+        self.assertTrue(ok, "Resueltas todas las causas, se admiten riegos")
+        self.assertTrue(self._wait_until(lambda: engine.state == "WATERING", 4))
+        self.assertTrue(self._both(central, engine, common.STATUS_AVAILABLE, "AVAILABLE", 6))
+
+    def _start_manual(self, central, engine):
+        engine.start_watering("MANUAL", 0)
+        self.assertEqual(engine.state, "WATERING")
+        self.assertTrue(self._wait_until(lambda: central.stations["WS-01"]["status"] == common.STATUS_WATERING, 5))
+
+    def _history_reasons(self, central):
+        with central._get_db() as db:
+            return [r["reason"] for r in db.execute(
+                "SELECT reason FROM watering_history WHERE ws_id = 'WS-01' ORDER BY rowid").fetchall()]
+
+    def test_37_alert_does_not_interrupt_manual_watering_until_f(self):
+        central, monitor, engine = self._start_cluster("WS-01")
+        self._start_manual(central, engine)
+        self._alert(central)
+        self.assertTrue(self._wait_until(lambda: engine.pending_weather_block, 3), "Bloqueo climático pendiente")
+        vol_before = engine.accumulated_vol
+        time.sleep(2.2)
+        self.assertEqual(engine.state, "WATERING", "La alerta no corta el riego manual")
+        self.assertEqual(central.stations["WS-01"]["status"], common.STATUS_WATERING)
+        self.assertGreater(engine.accumulated_vol, vol_before, "El riego manual sigue regando")
+        ok, _ = central.request_watering("FO-02", "WS-01", 3)
+        self.assertFalse(ok, "Sin riegos nuevos durante la alerta")
+
+        engine.finish_watering("MANUAL")  # tecla 'f'
+        self.assertTrue(self._both(central, engine, common.STATUS_OUT_OF_SERVICE, "BLOCKED"),
+                        "Tras 'f' la WS queda FUERA DE SERVICIO")
+        self.assertTrue(self._wait_until(lambda: self._history_reasons(central) == ["MANUAL"], 3),
+                        "El riego terminó con normalidad (motivo MANUAL)")
+        self._assert_no_new_waterings(central, engine)
+
+        self._alert(central, on=False)
+        self._assert_fully_operational(central, engine)
+        engine.running = monitor.running = central.running = False
+
+    def test_38_alert_cancelled_during_manual_watering_stays_in_service(self):
+        central, monitor, engine = self._start_cluster("WS-01")
+        self._start_manual(central, engine)
+        self._alert(central)
+        self.assertTrue(self._wait_until(lambda: engine.pending_weather_block, 3))
+        self._alert(central, on=False)
+        self.assertTrue(self._wait_until(lambda: not engine.pending_weather_block, 3), "Se anula el bloqueo pendiente")
+        self.assertEqual(engine.state, "WATERING")
+        engine.finish_watering("MANUAL")
+        self._assert_fully_operational(central, engine)
+        engine.running = monitor.running = central.running = False
+
+    def _leak_during_pending_alert(self, central, engine, manual: bool):
+        if manual:
+            self._start_manual(central, engine)
+        else:
+            central.request_watering("FO-01", "WS-01", 30)
+            self.assertTrue(self._wait_until(lambda: central.stations["WS-01"]["status"] == common.STATUS_WATERING, 5))
+        self._alert(central)
+        self.assertTrue(self._wait_until(lambda: engine.pending_weather_block, 3))
+        self.assertEqual(engine.state, "WATERING")
+        self._press_k(engine)  # fuga real: corta el riego al instante
+        self.assertNotEqual(engine.state, "WATERING", "La fuga interrumpe el riego inmediatamente")
+        self.assertTrue(self._wait_until(lambda: central.stations["WS-01"]["status"] == common.STATUS_LEAK, 5))
+        self.assertTrue(self._wait_until(lambda: "LEAK" in self._history_reasons(central), 3))
+        self.assertEqual(engine.state, "BLOCKED")
+        self._assert_no_new_waterings(central, engine)
+
+    def test_39_leak_during_manual_alert_then_leak_fixed_then_weather(self):
+        central, monitor, engine = self._start_cluster("WS-01")
+        self._leak_during_pending_alert(central, engine, manual=True)
+        self._press_k(engine)  # avería resuelta con la alerta aún vigente
+        self.assertTrue(self._both(central, engine, common.STATUS_OUT_OF_SERVICE, "BLOCKED"),
+                        "Sin fuga pero con alerta: FUERA DE SERVICIO, nunca DISPONIBLE")
+        time.sleep(1.5)  # varios latidos: no debe pasar a DISPONIBLE
+        self.assertEqual(central.stations["WS-01"]["status"], common.STATUS_OUT_OF_SERVICE)
+        self._assert_no_new_waterings(central, engine)
+        self._alert(central, on=False)
+        self._assert_fully_operational(central, engine)
+        engine.running = monitor.running = central.running = False
+
+    def test_40_leak_during_manual_alert_then_weather_then_leak_fixed(self):
+        central, monitor, engine = self._start_cluster("WS-01")
+        self._leak_during_pending_alert(central, engine, manual=True)
+        self._alert(central, on=False)  # el clima mejora con la avería aún activa
+        self.assertTrue(self._both(central, engine, common.STATUS_LEAK, "AVAILABLE"),
+                        "Se levanta el bloqueo climático del Engine, pero la WS sigue en FUGA")
+        self._assert_no_new_waterings(central, engine)  # la avería sigue impidiendo regar
+        self._press_k(engine)
+        self._assert_fully_operational(central, engine)
+        engine.running = monitor.running = central.running = False
+
+    def test_41_leak_during_fo_alert_both_orders(self):
+        """Mismo caso con un riego de FO (sin regresiones): fuga inmediata y recuperación coherente."""
+        central, monitor, engine = self._start_cluster("WS-01")
+        self._leak_during_pending_alert(central, engine, manual=False)
+        self._press_k(engine)
+        self.assertTrue(self._both(central, engine, common.STATUS_OUT_OF_SERVICE, "BLOCKED"))
+        self._alert(central, on=False)
+        self._assert_fully_operational(central, engine)
+        # Orden inverso con otro riego de FO
+        self._leak_during_pending_alert(central, engine, manual=False)
+        self._alert(central, on=False)
+        self.assertTrue(self._both(central, engine, common.STATUS_LEAK, "AVAILABLE"))
+        self._press_k(engine)
+        self._assert_fully_operational(central, engine)
+        engine.running = monitor.running = central.running = False
+
+    def _leak_then_alert_idle(self, central, engine):
+        self._press_k(engine)
+        self.assertTrue(self._wait_until(lambda: central.stations["WS-01"]["status"] == common.STATUS_LEAK, 5))
+        self._alert(central)
+        self.assertTrue(self._both(central, engine, common.STATUS_OUT_OF_SERVICE, "BLOCKED"))
+        self._assert_no_new_waterings(central, engine)
+
+    def test_42_leak_then_alert_then_leak_fixed_then_weather(self):
+        central, monitor, engine = self._start_cluster("WS-01")
+        self._leak_then_alert_idle(central, engine)
+        self._press_k(engine)
+        time.sleep(1.5)
+        self.assertEqual(central.stations["WS-01"]["status"], common.STATUS_OUT_OF_SERVICE,
+                         "Con la alerta vigente sigue FUERA DE SERVICIO")
+        self.assertEqual(engine.state, "BLOCKED")
+        self._assert_no_new_waterings(central, engine)
+        self._alert(central, on=False)
+        self._assert_fully_operational(central, engine)
+        engine.running = monitor.running = central.running = False
+
+    def test_43_leak_then_alert_then_weather_then_leak_fixed(self):
+        central, monitor, engine = self._start_cluster("WS-01")
+        self._leak_then_alert_idle(central, engine)
+        self._alert(central, on=False)
+        self.assertTrue(self._wait_until(lambda: central.stations["WS-01"]["status"] == common.STATUS_LEAK, 4),
+                        "Sin alerta pero con avería: FUGA")
+        self._assert_no_new_waterings(central, engine)
+        self._press_k(engine)
+        self._assert_fully_operational(central, engine)
+        engine.running = monitor.running = central.running = False
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

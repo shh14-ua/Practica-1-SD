@@ -322,6 +322,27 @@ class WMCentral:
         de CENTRAL (central_block) o una alerta climática vigente."""
         return bool(central_block) or ws_id in self.weather_alerts
 
+    def _resolve_leak_locked(self, ws_id: str, st: dict) -> bool:
+        """Avería resuelta en una WS en FUGA (requiere self.lock). Solo vuelve a DISPONIBLE si no queda
+        ninguna otra causa: con alerta climática vigente pasa a FUERA DE SERVICIO (y se bloquea el Engine).
+        Si la fuga cortó un riego con la alerta climática pendiente, el Engine quedó bloqueado: al quedar
+        DISPONIBLE se le envía ACTIVATE. Devuelve True si la WS queda FUERA DE SERVICIO."""
+        if ws_id in self.weather_alerts:
+            st.pop("engine_weather_blocked", None)  # el BLOCK deja el Engine en el estado que corresponde
+            self.set_station_status(ws_id, STATUS_OUT_OF_SERVICE)
+            self.send_ws_command(ws_id, "BLOCK")
+            return True
+        self.set_station_status(ws_id, STATUS_AVAILABLE)
+        if st.pop("engine_weather_blocked", False) and not st.get("keys_revoked") and not st.get("central_block"):
+            self.send_ws_command(ws_id, "ACTIVATE")
+        return False
+
+    def _mark_leak_cut_weather_block(self, ws_id: str, st: dict):
+        """Una fuga cortó un riego con la alerta climática pendiente: el Engine queda bloqueado (BLOCKED)
+        aunque Central muestre FUGA. Se anota para levantar ese bloqueo cuando ya no haya alerta."""
+        if st.get("pending_weather_stop") or ws_id in self.weather_alerts:
+            st["engine_weather_blocked"] = True
+
     def _save_security_state(self, ws_id: str):
         """Persiste el estado de revocación y la huella de la última credencial de una WS."""
         st = self.stations.get(ws_id) or {}
@@ -989,9 +1010,19 @@ class WMCentral:
                                 self.log("Clima favorable, pero la estación no tiene clave vigente: sigue FUERA DE "
                                          "SERVICIO", ws_id=clean_id)
                             else:
+                                st.pop("engine_weather_blocked", None)
                                 self.send_ws_command(clean_id, "ACTIVATE")
                                 self.set_station_status(clean_id, STATUS_AVAILABLE if st.get("engine_ok")
                                                         else STATUS_LEAK)
+                        elif st["status"] == STATUS_LEAK:
+                            # La fuga cortó un riego con la alerta climática pendiente: el Engine quedó
+                            # bloqueado. Se levanta el bloqueo climático (ACTIVATE); la WS sigue en FUGA y el
+                            # Engine no admite riegos mientras dure la avería.
+                            if (st.pop("engine_weather_blocked", False) and clean_id in self.station_sockets
+                                    and clean_id in self.station_keys):
+                                self.send_ws_command(clean_id, "ACTIVATE")
+                            self.log("Clima favorable, pero la estación sigue en FUGA hasta que se resuelva la avería",
+                                     ws_id=clean_id)
 
     # --------------------------------------------------------------------------
     # LOGGING Y NOTIFICACIONES
@@ -1403,9 +1434,15 @@ class WMCentral:
                                     st["engine_ok"] = True
                                     st["engine_reason"] = "OK"
                                     if st["status"] == STATUS_LEAK:
-                                        self.set_station_status(station_id, STATUS_AVAILABLE)
-                                        self.audit_event(station_id, client_ip, "RESTORED", "Engine operativo. Estación DISPONIBLE.")
-                                        self.log("Engine operativo confirmado. Estación disponible de nuevo.", ws_id=station_id)
+                                        if station_id in self.weather_alerts:
+                                            self.audit_event(station_id, client_ip, "FIXED_INCIDENCE",
+                                                             "Engine operativo. Sigue FUERA DE SERVICIO por alerta climática.")
+                                            self.log("Avería resuelta, pero sigue la alerta climática: la estación "
+                                                     "queda FUERA DE SERVICIO", ws_id=station_id)
+                                        else:
+                                            self.audit_event(station_id, client_ip, "RESTORED", "Engine operativo. Estación DISPONIBLE.")
+                                            self.log("Engine operativo confirmado. Estación disponible de nuevo.", ws_id=station_id)
+                                        self._resolve_leak_locked(station_id, st)
                             is_blocked = st["status"] == STATUS_OUT_OF_SERVICE
                         else:
                             is_blocked = False
@@ -1423,8 +1460,10 @@ class WMCentral:
                             st["engine_reason"] = reason_text
                             self.audit_event(station_id, client_ip, "LEAK_INCIDENCE", f"Avería/fuga reportada: {reason_text}")
                             if st["status"] == STATUS_OUT_OF_SERVICE:
+                                causa = ("alerta climática" if station_id in self.weather_alerts
+                                         and not st.get("central_block") else "bloqueo de CENTRAL")
                                 self.log(
-                                    f"Incidencia reportada ({reason_text}); se mantiene en FUERA DE SERVICIO por bloqueo de CENTRAL",
+                                    f"Incidencia reportada ({reason_text}); se mantiene en FUERA DE SERVICIO por {causa}",
                                     ws_id=station_id
                                 )
                                 return make_reply("OK#BLOCKED")
@@ -1433,6 +1472,7 @@ class WMCentral:
                             self.set_station_status(station_id, STATUS_LEAK)
                             self.log(f"¡AVERÍA / FUGA DETECTADA! ({reason_text})", ws_id=station_id)
                             if was_watering:
+                                self._mark_leak_cut_weather_block(station_id, st)
                                 op_interrupted = st["operator"]
                                 vol_interrupted = st["vol"]
                                 start_interrupted = st["start_time"] or datetime.now().isoformat()
@@ -1465,23 +1505,32 @@ class WMCentral:
                             self.audit_event(station_id, client_ip, "FIXED_INCIDENCE", "Avería resuelta comunicada por Monitor.")
                             if st["status"] == STATUS_OUT_OF_SERVICE:
                                 self.send_ws_command(station_id, "BLOCK")
+                                if station_id in self.weather_alerts and not st.get("central_block"):
+                                    motivo = "hasta que se cancele la alerta climática"
+                                else:
+                                    motivo = "hasta orden de activación"
                                 self.log(
-                                    "Engine operativo detectado; la estación se mantiene en FUERA DE SERVICIO hasta orden de activación",
+                                    f"Engine operativo detectado; la estación se mantiene en FUERA DE SERVICIO {motivo}",
                                     ws_id=station_id
                                 )
                                 return make_reply("OK#BLOCKED")
                             if st["status"] == STATUS_LEAK:
                                 last_leak = st.pop("last_leak_summary", None)
+                                still_blocked = station_id in self.weather_alerts
+                                destino = ("Sigue FUERA DE SERVICIO por alerta climática." if still_blocked
+                                           else "Estación disponible de nuevo.")
                                 if last_leak:
                                     self.log(
                                         f"Avería de fuga RESUELTA. Estado final del riego previo: "
                                         f"{last_leak['vol']:.2f} L en {last_leak['dur']} s (Op: {last_leak['op']}). "
-                                        f"Estación disponible de nuevo.",
+                                        f"{destino}",
                                         ws_id=station_id
                                     )
                                 else:
-                                    self.log("Avería de fuga RESUELTA. Estación disponible de nuevo.", ws_id=station_id)
-                                self.set_station_status(station_id, STATUS_AVAILABLE)
+                                    self.log(f"Avería de fuga RESUELTA. {destino}", ws_id=station_id)
+                                self._resolve_leak_locked(station_id, st)
+                                if still_blocked:
+                                    return make_reply("OK#BLOCKED")
                     return make_reply("OK")
 
                 return make_reply("STATUS#KO#Comando no reconocido")
@@ -1831,6 +1880,8 @@ class WMCentral:
 
                 st["operator"] = None
                 st["flow"] = 0.0
+                if reason == "LEAK":
+                    self._mark_leak_cut_weather_block(ws_id, st)
                 pending_weather_stop = bool(st.pop("pending_weather_stop", False)) or (ws_id in self.weather_alerts)
                 if st["status"] == STATUS_WATERING:
                     if reason == "LEAK":
