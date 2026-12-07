@@ -248,13 +248,10 @@ class FieldOperator:
     def run_interactive(self):
         help_text = (
             f"\n{COLOR_BOLD}COMANDOS OPERARIO ({self.op_id}):{COLOR_RESET}\n"
-            f"  {COLOR_BOLD}r <WS> [seg]{COLOR_RESET}  -> Pedir a CENTRAL un riego en la estación <WS> durante [seg] segundos\n"
-            f"                   (10 s si se omite). CENTRAL comprueba el operario, la estación y su\n"
-            f"                   disponibilidad; aquí se ven su respuesta, el caudal en directo y el\n"
-            f"                   resumen final del servicio (ej: r WS-01 15)\n"
-            f"  {COLOR_BOLD}l{COLOR_RESET}             -> Listar las estaciones con su ubicación, estado y caudal, según el\n"
-            f"                   último estado publicado por CENTRAL (avisa si está desactualizado)\n"
-            f"  {COLOR_BOLD}q{COLOR_RESET}             -> Cerrar este operario (en el laboratorio también detiene su contenedor)\n"
+            f"  {COLOR_BOLD}r <WS> [seg]{COLOR_RESET} -> Pedir a Central un riego en la estación <WS> durante\n"
+            f"                  [seg] segundos (10 s si se omite).\n"
+            f"  {COLOR_BOLD}l{COLOR_RESET} -> Listar estaciones.\n"
+            f"  {COLOR_BOLD}q{COLOR_RESET} -> Cerrar operario.\n"
             f"  Para dejar el menú sin cerrar el operario (lab.sh attach / docker attach): Ctrl-P Ctrl-Q\n"
         )
         print(help_text, flush=True)
