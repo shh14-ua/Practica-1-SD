@@ -23,7 +23,8 @@ Credenciales en este PC:
       Con --solo, las demás estaciones de la copia quedan en reserva.
   status  --data DIR --ws WS-01,WS-02 [--activar-reserva] [REGISTRY]
       Para deploy/lab.sh antes de arrancar: una línea "WS-NN ESTADO" por estación (OK, ACTIVADA, RESERVA,
-      FALTA_REGISTRADA, FALTA_LIBRE o FALTA_DESCONOCIDO).
+      FALTA_REGISTRADA, FALTA_LIBRE o FALTA_DESCONOCIDO). Con REGISTRY comprueba además la vigencia real de
+      las credenciales presentes: OK, NO_VIGENTE, LIBRE, INACTIVA o SIN_COMPROBAR (Registry no accesible).
 
   REGISTRY = --registry https://HOST:PUERTO --ca CERT.pem   (consultas de solo lectura: GET /api/stations y
              POST /api/verify, por HTTPS con el certificado fijado; no modifican nada en Registry)
@@ -490,20 +491,48 @@ def cmd_restore(args):
 # ------------------------------------------------------------------------------------------------
 # status (antes de arrancar estaciones)
 # ------------------------------------------------------------------------------------------------
+STATUS_OF_REASON = {"VALID": "OK", "EXPIRED": "OK", "INVALID": "NO_VIGENTE",
+                    "NOT_REGISTERED": "LIBRE", "INACTIVE": "INACTIVA"}
+
+
 def cmd_status(args):
+    """Una línea "WS-NN ESTADO" por estación. Sin REGISTRY (compatibilidad) solo mira los ficheros:
+    OK | RESERVA | ACTIVADA | FALTA_*. Con REGISTRY comprueba además la vigencia real de cada credencial
+    local (POST /api/verify, solo lectura):
+      OK           vigente (o caducada pero vigente: el Monitor la renueva al autenticarse)
+      NO_VIGENTE   ya no es la vigente (p. ej. renovada después en otro PC): la WS no podrá autenticarse
+      LIBRE        la estación no está registrada: el Monitor la registrará al arrancar
+      INACTIVA     la estación figura inactiva en WM_Registry
+      SIN_COMPROBAR  hay credencial, pero WM_Registry no responde (no se sabe si es vigente)
+    Una credencial en reserva NO_VIGENTE o INACTIVA no se activa (se queda en la reserva)."""
     local = local_creds(args.data)
     registered, reg = None, make_registry(args)
+
+    def validity(ws, cred):
+        nonlocal reg
+        if reg is None:  # sin REGISTRY: None (compatibilidad); Registry caído durante la consulta: UNAVAILABLE
+            return "UNAVAILABLE" if checked else None
+        try:
+            return reg.check(ws, cred)
+        except RegistryUnavailable:
+            reg = None  # no se insiste con cada estación: el resto queda SIN_COMPROBAR
+            return "UNAVAILABLE"
+
+    checked = reg is not None
     for ws in parse_ws_list(args.ws):
         cur = local.get(ws)
-        if cur and cur[1] == ACTIVE:
-            state = "OK"
-        elif cur:
-            if args.activar_reserva:
-                write_private(os.path.join(args.data, ACTIVE, f"{ws}.cred"), cur[0])
-                os.remove(os.path.join(args.data, RESERVE, f"{ws}.cred"))
-                state = "ACTIVADA"
-            else:
-                state = "RESERVA"
+        if cur:
+            reason = validity(ws, cur[0]) if checked else None
+            state = "OK" if reason is None else STATUS_OF_REASON.get(reason, "SIN_COMPROBAR")
+            if cur[1] == RESERVE:
+                if not args.activar_reserva:
+                    state = "RESERVA"
+                elif state in ("NO_VIGENTE", "INACTIVA"):
+                    pass  # no se activa una credencial que no puede autenticarse
+                else:
+                    write_private(os.path.join(args.data, ACTIVE, f"{ws}.cred"), cur[0])
+                    os.remove(os.path.join(args.data, RESERVE, f"{ws}.cred"))
+                    state = "ACTIVADA"
         else:
             if registered is None and reg is not None:
                 try:

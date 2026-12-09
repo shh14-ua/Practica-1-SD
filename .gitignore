@@ -56,3 +56,6 @@ deploy/estaciones.local.conf
 # Copias cifradas de credenciales de las WS (deploy/lab.sh creds): nunca al repositorio
 *.wmcred
 wm_credenciales/
+
+# Estado local de deploy/lab.sh (cantidades de FO y WS usadas por última vez en este PC)
+deploy/lab_state.local/

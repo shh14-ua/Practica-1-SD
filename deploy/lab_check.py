@@ -11,6 +11,8 @@ Ayudante de deploy/lab.sh. Se ejecuta DENTRO de la imagen wm_app (no requiere he
   check-https URL CA HOST             GET por HTTPS validado con CA (respuesta 2xx).
   check-http URL                      GET por HTTP (respuesta 200).
   check-kafka BOOTSTRAP               Metadatos reales del broker: debe anunciar BOOTSTRAP.
+      Los fallos de conexión se clasifican: [TIMEOUT] (la red suele bloquear el puerto), [RECHAZADA]
+      (servicio detenido), [DNS], [RED], [TLS], [CERTIFICADO] (nunca se continúa) y [HTTP].
   busy-ports PUERTO...                Imprime los puertos locales (127.0.0.1) que ya tienen algo escuchando.
   gen-cities ESTACIONES SALIDA N [--reset]
       Genera el fichero de ciudades de WM_W (JSON {"WS-01": "Madrid", ...}) para WS-01..WS-N a partir
@@ -30,6 +32,7 @@ import socket
 import ssl
 import sys
 import time
+import urllib.error
 import urllib.request
 
 
@@ -84,7 +87,8 @@ def cmd_fetch_cert(name, host, port, expected, outdir, *flags):
     try:
         pem = ssl.get_server_certificate((host, int(port)), timeout=10)
     except Exception as exc:
-        print(f"  {name}: no se pudo contactar con {host}:{port} ({type(exc).__name__}).")
+        cat, why = classify(exc)
+        print(f"  {name}: no se pudo contactar con {host}:{port} [{cat}] {why}.")
         return 1
     ok, why = verify_pem(pem, expected, host)
     if not ok:
@@ -113,40 +117,90 @@ def cmd_verify_cert(path, expected, host):
     return 0 if ok else 1
 
 
+NET_TIMEOUT = float(os.getenv("WM_LAB_NET_TIMEOUT", "8"))
+
+
+def classify(exc) -> tuple:
+    """Clasifica un fallo de conexión: (categoría, explicación con lo que conviene hacer).
+    Categorías: TIMEOUT, RECHAZADA, DNS, CERTIFICADO, TLS, HTTP, OTRO."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return "HTTP", f"el servicio responde con HTTP {exc.code}"
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
+        exc = exc.reason
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return ("CERTIFICADO", "el certificado presentado NO es el autorizado o no corresponde al servidor: "
+                "no se continúa (no se debilita TLS). Si AWS cambió el certificado, actualice la huella en "
+                "deploy/lab.conf y ejecute ./deploy/lab.sh setup pc2 --replace-certs")
+    if isinstance(exc, ssl.SSLError):
+        return "TLS", f"fallo en el handshake TLS ({getattr(exc, 'reason', None) or exc}): ¿es el puerto correcto?"
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return ("TIMEOUT", "sin respuesta: lo más probable es que la RED bloquee este puerto de salida (p. ej. "
+                "eduroam o la red de la universidad). Compruebe otro destino en el mismo puerto: "
+                "'nc -vz -w 5 portquiz.net PUERTO'; si también falla, use otra red (punto de acceso del móvil, "
+                "red cableada del laboratorio)")
+    if isinstance(exc, ConnectionRefusedError):
+        return "RECHAZADA", "el equipo responde pero no hay ningún servicio en ese puerto (¿servicio detenido?)"
+    if isinstance(exc, socket.gaierror):
+        return "DNS", "no se puede resolver el nombre del servidor (revise CENTRAL_HOST/KAFKA_BOOTSTRAP y el DNS)"
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in (101, 113):  # red/host inalcanzable
+        return "RED", f"red o equipo inalcanzable ({exc.strerror}): revise la conexión de este PC"
+    return "OTRO", f"{type(exc).__name__}: {exc}"
+
+
+def fail(label, exc) -> int:
+    cat, why = classify(exc)
+    print(f"  {label}: FALLO [{cat}] {why}")
+    return 1
+
+
+def tcp_probe(host, port):
+    """Conexión TCP simple: None si responde; si no, la excepción (para clasificarla)."""
+    try:
+        socket.create_connection((host, int(port)), timeout=NET_TIMEOUT).close()
+        return None
+    except Exception as exc:
+        return exc
+
+
 def cmd_check_tls(host, port, ca):
+    label = f"Central TLS {host}:{port}"
     try:
         ctx = ssl.create_default_context(cafile=ca)
-        with ctx.wrap_socket(socket.create_connection((host, int(port)), timeout=8), server_hostname=host) as s:
-            print(f"  Central TLS {host}:{port}: correcto ({s.version()}, certificado validado)")
+        with ctx.wrap_socket(socket.create_connection((host, int(port)), timeout=NET_TIMEOUT),
+                             server_hostname=host) as s:
+            print(f"  {label}: correcto ({s.version()}, certificado validado)")
         return 0
     except Exception as exc:
-        print(f"  Central TLS {host}:{port}: FALLO ({type(exc).__name__}: {exc})")
-        return 1
+        return fail(label, exc)
 
 
 def cmd_check_https(url, ca, host):
+    label = f"Registry {url}"
     try:
         ctx = ssl.create_default_context(cafile=ca)
-        with urllib.request.urlopen(url, context=ctx, timeout=8) as r:
-            print(f"  Registry {url}: correcto (HTTP {r.status}, certificado validado para {host})")
+        with urllib.request.urlopen(url, context=ctx, timeout=NET_TIMEOUT) as r:
+            print(f"  {label}: correcto (HTTP {r.status}, certificado validado para {host})")
             return 0
     except Exception as exc:
-        print(f"  Registry {url}: FALLO ({type(exc).__name__}: {exc})")
-        return 1
+        return fail(label, exc)
 
 
 def cmd_check_http(url):
+    label = f"API_Central {url}"
     try:
-        with urllib.request.urlopen(url, timeout=8) as r:
+        with urllib.request.urlopen(url, timeout=NET_TIMEOUT) as r:
             ok = r.status == 200
-            print(f"  API_Central {url}: {'correcto' if ok else 'FALLO'} (HTTP {r.status})")
+            print(f"  {label}: {'correcto' if ok else 'FALLO'} (HTTP {r.status})")
             return 0 if ok else 1
     except Exception as exc:
-        print(f"  API_Central {url}: FALLO ({type(exc).__name__}: {exc})")
-        return 1
+        return fail(label, exc)
 
 
 def cmd_check_kafka(bootstrap):
+    host, _, port = bootstrap.rpartition(":")
+    probe = tcp_probe(host, port)
+    if probe is not None:  # sin TCP no tiene sentido preguntar a Kafka: se explica el motivo real
+        return fail(f"Kafka {bootstrap}", probe)
     try:
         from kafka import KafkaAdminClient
         admin = KafkaAdminClient(bootstrap_servers=bootstrap, client_id="wm-lab-check",
@@ -154,7 +208,9 @@ def cmd_check_kafka(bootstrap):
         brokers = [f"{b['host']}:{b['port']}" for b in admin.describe_cluster()["brokers"]]
         admin.close()
     except Exception as exc:
-        print(f"  Kafka {bootstrap}: FALLO ({type(exc).__name__}: {exc})")
+        print(f"  Kafka {bootstrap}: FALLO [KAFKA] el puerto responde, pero el cliente Kafka no pudo completar la "
+              f"conexión ({type(exc).__name__}): revise que el broker anuncie (advertised.listeners) una dirección "
+              f"accesible desde este PC")
         return 1
     if bootstrap not in brokers:
         print(f"  Kafka {bootstrap}: el broker anuncia {brokers}, no {bootstrap}: los clientes no podrán usarlo.")

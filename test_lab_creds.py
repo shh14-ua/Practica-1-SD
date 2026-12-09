@@ -320,14 +320,18 @@ class LabCredsScriptTests(RegistryTestBase):
         self.assertEqual(cred_of(pc_c, "WS-03"), new)
 
     def test_06_status_reports_missing_registered_and_free_ids(self):
-        self.register("WS-01")
+        valid = self.register("WS-01")
         self.register("WS-02")
         self.registry.db.unregister_station("WS-03", admin=True)
-        pc = put_creds(os.path.join(self.tmp, "pc"), {"WS-01": "x-cred-01"}, states=False)
+        pc = put_creds(os.path.join(self.tmp, "pc"), {"WS-01": valid}, states=False)
         put_creds(pc, {"WS-04": "x-cred-04"}, sub="credentials_reserva", states=False)
         r = self.run_creds("status", "--data", pc, "--ws", "WS-01,WS-02,WS-03,WS-04")
         self.assertEqual(r.stdout.split("\n")[:4],
                          ["WS-01 OK", "WS-02 FALTA_REGISTRADA", "WS-03 FALTA_LIBRE", "WS-04 RESERVA"], r.stdout)
+        # Vigencia real: una credencial que ya no es la vigente NO cuenta como lista (antes bastaba el fichero)
+        self.renew("WS-01", valid)
+        r = self.run_creds("status", "--data", pc, "--ws", "WS-01")
+        self.assertEqual(r.stdout.strip(), "WS-01 NO_VIGENTE", r.stdout)
         bad = [sys.executable, CREDS, "status", "--data", pc, "--ws", "WS-02",
                "--registry", f"https://127.0.0.1:{free_port()}", "--ca", self.cert]
         r = subprocess.run(bad, capture_output=True, text=True, timeout=60)
@@ -422,7 +426,7 @@ class LabShCredsTests(RegistryTestBase):
     def _tree(self, name):
         root = os.path.join(self.tmp, name)
         shutil.copytree(os.path.join(ROOT, "deploy"), os.path.join(root, "deploy"),
-                        ignore=shutil.ignore_patterns("__pycache__", "*.local.conf"))
+                        ignore=shutil.ignore_patterns("__pycache__", "*.local.conf", "lab_state.local"))
         with open(os.path.join(root, "deploy", "lab.local.conf"), "w") as f:
             f.write(f'CENTRAL_HOST="127.0.0.1"\nREGISTRY_PORT="{self.port}"\nREGISTRY_CERT_SHA256="{self.fp}"\n')
         os.makedirs(os.path.join(root, "data", "certs"))
@@ -505,8 +509,8 @@ class LabShCredsTests(RegistryTestBase):
 
         r = self.lab(self.pc_b, "status", "--ws", "7", stdin="")  # sin terminal: solo avisa
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("Faltan las credenciales de WS-01 WS-02 WS-07", r.stdout)
-        self.assertIn("se registrarán al arrancar): WS-03 WS-04 WS-05 WS-06", r.stdout)
+        self.assertIn("registradas en WM_Registry pero sin credencial en este PC: WS-01 WS-02 WS-07", r.stdout)
+        self.assertIn("como estaciones nuevas): WS-03 WS-04 WS-05 WS-06", r.stdout)
         self.assertIn("creds restore", r.stdout)
         self.assertFalse(os.path.exists(os.path.join(self.pc_b, "data", "credentials")))
 
