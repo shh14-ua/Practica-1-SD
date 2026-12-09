@@ -101,6 +101,13 @@ class WMCentral:
         # Transacciones cuyo START se canceló por una alerta antes de confirmarse {transaction_id: hora}
         self._weather_cancelled_tx: Dict[str, float] = {}
         self._revoked_cred_fp: Dict[str, Optional[str]] = {}
+        # Recuperación/transferencia de identidad en WM_Registry ('epoch' de cada WS): epoch con que se
+        # autenticó la sesión vigente y huella de la credencial de la sesión sustituida por una transferencia
+        # (a la que se responde TRANSFERRED para que el Monitor antiguo deje de reintentar).
+        self._session_epoch: Dict[str, int] = {}
+        self._superseded_fp: Dict[str, str] = {}
+        # 'epoch' devuelto por la última verificación de credencial de cada hilo de conexión
+        self._auth_epoch = threading.local()
 
         # Alertas meteorológicas activas (Release 2 - WM_W) {ws_id: alert_info}
         self.weather_alerts: Dict[str, Dict[str, Any]] = {}
@@ -232,8 +239,14 @@ class WMCentral:
                     revoked_at TEXT
                 )
             """)
-            if "central_block" not in {f[1] for f in db.execute("PRAGMA table_info(station_security)")}:
+            sec_cols = {f[1] for f in db.execute("PRAGMA table_info(station_security)")}
+            if "central_block" not in sec_cols:
                 db.execute("ALTER TABLE station_security ADD COLUMN central_block INTEGER NOT NULL DEFAULT 0")
+            # Transferencia de identidad (migración aditiva)
+            if "last_epoch" not in sec_cols:
+                db.execute("ALTER TABLE station_security ADD COLUMN last_epoch INTEGER NOT NULL DEFAULT 0")
+            if "superseded_fp" not in sec_cols:
+                db.execute("ALTER TABLE station_security ADD COLUMN superseded_fp TEXT")
             # Añadir identificador único sin perder el historial anterior
             columnas = {
                 fila[1] for fila in db.execute("PRAGMA table_info(watering_history)")
@@ -311,6 +324,9 @@ class WMCentral:
             for r in db.execute("SELECT * FROM station_security").fetchall():
                 if r["last_cred_fp"]:
                     self._last_cred_fp[r["ws_id"]] = r["last_cred_fp"]
+                self._session_epoch[r["ws_id"]] = int(r["last_epoch"] or 0)
+                if r["superseded_fp"]:
+                    self._superseded_fp[r["ws_id"]] = r["superseded_fp"]
                 st = self.stations.get(r["ws_id"])
                 if r["revoked"] and st:
                     st["keys_revoked"] = True
@@ -351,10 +367,12 @@ class WMCentral:
         with self.lock, self._get_db() as db:
             db.execute(
                 """INSERT INTO station_security (ws_id, last_cred_fp, revoked, revoked_cred_fp,
-                                                 central_block, revoked_at)
-                   VALUES (?, ?, ?, ?, ?, ?)
+                                                 central_block, revoked_at, last_epoch, superseded_fp)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(ws_id) DO UPDATE SET
                        last_cred_fp = excluded.last_cred_fp,
+                       last_epoch = excluded.last_epoch,
+                       superseded_fp = excluded.superseded_fp,
                        revoked = excluded.revoked,
                        revoked_cred_fp = excluded.revoked_cred_fp,
                        central_block = excluded.central_block,
@@ -364,7 +382,8 @@ class WMCentral:
                 (ws_id, self._last_cred_fp.get(ws_id), int(revoked),
                  self._revoked_cred_fp.get(ws_id) if revoked else None,
                  int(bool(st.get("central_block"))) if revoked else 0,
-                 datetime.now().isoformat() if revoked else None)
+                 datetime.now().isoformat() if revoked else None,
+                 int(self._session_epoch.get(ws_id, 0)), self._superseded_fp.get(ws_id))
             )
             db.commit()
 
@@ -524,9 +543,13 @@ class WMCentral:
                 str(item.get("id", "")).strip().upper(): str(item.get("status", "ACTIVE")).upper() == "ACTIVE"
                 for item in data.get("stations", []) if isinstance(item, dict)
             }
+            epochs = {}
+            for item in data.get("stations", []):
+                if isinstance(item, dict) and isinstance(item.get("epoch"), int) and not isinstance(item.get("epoch"), bool):
+                    epochs[str(item.get("id", "")).strip().upper()] = item["epoch"]
             ok = True
         except Exception as exc:
-            registered, ok = None, False
+            registered, ok, epochs = None, False, {}
             reason = exc.__class__.__name__
         with self.lock:
             was_available = self.registry_available
@@ -534,6 +557,8 @@ class WMCentral:
             self.registry_checked_at = datetime.now().strftime("%H:%M:%S")
             if ok:
                 self.registry_registered = registered
+        if epochs:
+            self.handle_registry_epochs(epochs)
         if ok and was_available is False:
             self.log("WM_Registry accesible de nuevo: estado de registro de las WS actualizado.")
         elif ok and was_available is None:
@@ -561,11 +586,19 @@ class WMCentral:
     # credencial actual), INVALID / NOT_REGISTERED / INACTIVE (credencial no válida) y UNAVAILABLE
     # (WM_Registry no responde: no se puede verificar y se deniega).
     def check_registry_credential(self, ws_id: str, credential: str) -> str:
-        """Clasifica la credencial de una estación consultando WM_Registry (BD local o API HTTPS)."""
+        """Clasifica la credencial de una estación consultando WM_Registry (BD local o API HTTPS).
+        El 'epoch' de la identidad queda en self._auth_epoch.value (por hilo) para la autenticación."""
+        reason, epoch = self.check_registry_credential_ex(ws_id, credential)
+        self._auth_epoch.value = epoch
+        return reason
+
+    def check_registry_credential_ex(self, ws_id: str, credential: str) -> tuple:
+        """Como check_registry_credential, y además el 'epoch' de la identidad en WM_Registry
+        (número de recuperaciones/transferencias; 0 si el Registry no lo indica)."""
         clean_id = ws_id.strip().upper()
         clean_cred = credential.strip()
         if not clean_cred:
-            return "INVALID"
+            return "INVALID", 0
 
         # 1. Consulta directa a la BD de Registry si existe localmente (concluyente si la WS figura en ella)
         if os.path.isfile(self.registry_db_path):
@@ -573,26 +606,25 @@ class WMCentral:
                 with sqlite3.connect(self.registry_db_path, check_same_thread=False) as reg_db:
                     reg_db.row_factory = sqlite3.Row
                     cols = {r[1] for r in reg_db.execute("PRAGMA table_info(registry_stations)")}
-                    if "expires_at" in cols:
-                        row = reg_db.execute(
-                            "SELECT credential, expires_at, status FROM registry_stations WHERE id = ?", (clean_id,)
-                        ).fetchone()
-                    else:
-                        row = reg_db.execute(
-                            "SELECT credential, NULL AS expires_at, status FROM registry_stations WHERE id = ?", (clean_id,)
-                        ).fetchone()
+                    exp_col = "expires_at" if "expires_at" in cols else "NULL AS expires_at"
+                    epoch_col = "epoch" if "epoch" in cols else "0 AS epoch"
+                    row = reg_db.execute(
+                        f"SELECT credential, {exp_col}, status, {epoch_col} FROM registry_stations WHERE id = ?",
+                        (clean_id,)
+                    ).fetchone()
                     if row and row["status"] == "ACTIVE":
+                        epoch = int(row["epoch"] or 0)
                         # Igual que WM_Registry: EXPIRED solo si la credencial coincide con la vigente
                         if not hmac.compare_digest(row["credential"].encode("utf-8"), clean_cred.encode("utf-8")):
-                            return "INVALID"
+                            return "INVALID", epoch
                         exp = row["expires_at"]
                         if exp:
                             try:
                                 if datetime.now() > datetime.fromisoformat(exp):
-                                    return "EXPIRED"
+                                    return "EXPIRED", epoch
                             except ValueError:
                                 pass
-                        return "VALID"
+                        return "VALID", epoch
             except Exception:
                 pass
 
@@ -608,15 +640,19 @@ class WMCentral:
             req = urllib.request.Request(url, data=req_data, headers={"Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(req, context=ctx, timeout=2.5) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
+                try:
+                    epoch = int(res.get("epoch") or 0)
+                except (TypeError, ValueError):
+                    epoch = 0
                 if res.get("valid", False):
-                    return "VALID"
+                    return "VALID", epoch
                 reason = str(res.get("reason") or "INVALID").upper()
-                return reason if reason in ("EXPIRED", "INVALID", "NOT_REGISTERED", "INACTIVE") else "INVALID"
+                return (reason if reason in ("EXPIRED", "INVALID", "NOT_REGISTERED", "INACTIVE") else "INVALID"), epoch
         except Exception as exc:
             # Sin respuesta verificable del Registry se deniega (no hay aceptación por defecto)
             self.log(f"WM_Registry no responde: no se pudo verificar la credencial de {clean_id} ({exc}). "
                      f"Acceso denegado.", ws_id=clean_id)
-        return "UNAVAILABLE"
+        return "UNAVAILABLE", 0
 
     def verify_registry_credential(self, ws_id: str, credential: str) -> bool:
         """Verifica si la credencial de una estación es válida (vigente) en WM_Registry."""
@@ -640,6 +676,55 @@ class WMCentral:
                  f"credencial renovada", ws_id=st_id)
         return ("STATUS#REVOKED#Claves revocadas por Central: renueve la credencial en "
                 "WM_Registry y re-autentiquese (opcion k del Monitor)")
+
+    def _reject_if_transferred_credential(self, st_id: str, cred_fp: str, client_ip: str) -> Optional[str]:
+        """STATUS#KO#TRANSFERRED si la credencial presentada es la de una sesión sustituida porque la
+        identidad de la WS se recuperó/transfirió en WM_Registry desde otro equipo."""
+        with self.lock:
+            old_fp = self._superseded_fp.get(st_id)
+            if not (old_fp and hmac.compare_digest(cred_fp, old_fp)):
+                return None
+        if self._audit_throttled(st_id, client_ip, "AUTH_FAILED", "TRANSFERRED",
+                                 f"Autenticación DENEGADA para {st_id}: la identidad se transfirió a otro equipo "
+                                 f"y esta credencial ya no es válida.", interval=60.0):
+            self.log(f"Autenticación DENEGADA para {st_id} desde {client_ip}: identidad transferida a otro equipo.",
+                     ws_id=st_id)
+        return ("STATUS#KO#TRANSFERRED#La identidad de esta estacion se ha transferido a otro equipo: "
+                "este Monitor deja de prestar servicio")
+
+    def handle_registry_epochs(self, epochs: Dict[str, int]):
+        """Llamado con el 'epoch' de cada WS que publica WM_Registry. Si una identidad se ha recuperado o
+        transferido (epoch mayor que el de su sesión), se invalida la sesión anterior aunque el Monitor
+        nuevo aún no se haya autenticado: se cierra su socket y se borra su clave simétrica (el Engine
+        antiguo deja de poder enviar mensajes válidos) y su credencial queda marcada como sustituida."""
+        for ws_id, epoch in epochs.items():
+            with self.lock:
+                if epoch <= self._session_epoch.get(ws_id, 0):
+                    continue
+                prev_fp = self._last_cred_fp.get(ws_id)
+                self._session_epoch[ws_id] = epoch
+                if prev_fp:
+                    self._superseded_fp[ws_id] = prev_fp
+                had_key = self.station_keys.pop(ws_id, None) is not None
+                self._evt_seq.pop(ws_id, None)
+                sock = self.station_sockets.get(ws_id)
+                known = ws_id in self.stations
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)  # su hilo lo cierra y aplica la desconexión habitual
+                except (OSError, ValueError):
+                    pass
+            if known:
+                self._save_security_state(ws_id)
+                self.audit_event(
+                    ws_id, self._ws_origin(ws_id), "SESSION_TRANSFERRED",
+                    f"Identidad de {ws_id} recuperada/transferida en WM_Registry (epoch {epoch}): "
+                    + ("sesión del Monitor anterior cerrada y clave simétrica anulada." if (sock or had_key)
+                       else "la credencial anterior queda invalidada."),
+                    "El Monitor anterior recibirá TRANSFERRED si intenta autenticarse de nuevo"
+                )
+                self.log(f"Identidad de {ws_id} transferida en WM_Registry (epoch {epoch}): sesión anterior invalidada.",
+                         ws_id=ws_id)
 
     def _deny_registry_auth(self, st_id: str, client_ip: str, reason: str) -> str:
         """Audita y responde una autenticación denegada por WM_Registry según el motivo."""
@@ -1295,9 +1380,17 @@ class WMCentral:
                     if revoked_resp:
                         return revoked_resp
 
-                    # 2º Verificación obligatoria contra WM_Registry (Release 2), fuera del lock global
+                    # 2º Credencial de una sesión sustituida por una transferencia de la identidad a otro
+                    # equipo: respuesta específica para que el Monitor antiguo deje de reintentar.
+                    transferred_resp = self._reject_if_transferred_credential(st_id, cred_fp, client_ip)
+                    if transferred_resp:
+                        return transferred_resp
+
+                    # 3º Verificación obligatoria contra WM_Registry (Release 2), fuera del lock global
                     # para no bloquear la Central mientras se consulta el Registry.
+                    self._auth_epoch.value = 0
                     reg_reason = self.check_registry_credential(st_id, cred)
+                    reg_epoch = int(getattr(self._auth_epoch, "value", 0) or 0)
                     if reg_reason != "VALID":
                         return self._deny_registry_auth(st_id, client_ip, reg_reason)
 
@@ -1354,6 +1447,18 @@ class WMCentral:
                         st["engine_ok"] = False
                         st["engine_reason"] = "Engine no conectado al Monitor"
 
+                        prev_fp = self._last_cred_fp.get(st_id)
+                        prev_ip = self._station_ip.get(st_id)
+                        identity_moved = reg_epoch > self._session_epoch.get(st_id, 0)
+                        if identity_moved:
+                            # Primera autenticación tras una recuperación/transferencia: la credencial de la
+                            # sesión anterior queda marcada como sustituida (su Monitor recibirá TRANSFERRED)
+                            if prev_fp and not hmac.compare_digest(prev_fp, cred_fp):
+                                self._superseded_fp[st_id] = prev_fp
+                        if reg_epoch >= self._session_epoch.get(st_id, 0):
+                            self._session_epoch[st_id] = reg_epoch
+                        if self._superseded_fp.get(st_id) and hmac.compare_digest(self._superseded_fp[st_id], cred_fp):
+                            self._superseded_fp.pop(st_id, None)  # vuelve a ser la vigente (no debería ocurrir)
                         self._last_cred_fp[st_id] = cred_fp
                         self._station_ip[st_id] = client_ip
                         # La credencial acaba de ser verificada contra WM_Registry: reflejar alta de inmediato
@@ -1386,6 +1491,13 @@ class WMCentral:
                         )
                         self._save_security_state(st_id)
 
+                        if identity_moved:
+                            self.audit_event(
+                                st_id, client_ip, "IDENTITY_TRANSFERRED",
+                                f"Estación {st_id} autenticada con una identidad recuperada/transferida en "
+                                f"WM_Registry (epoch {reg_epoch}). La sesión y la credencial anteriores quedan invalidadas.",
+                                f"IP anterior: {prev_ip or 'desconocida'} | IP nueva: {client_ip}"
+                            )
                         self.audit_event(
                             st_id, client_ip, "AUTH_SUCCESS",
                             f"Estación {st_id} AUTENTICADA con éxito en Central. Clave simétrica única generada.",
@@ -2237,6 +2349,30 @@ class WMCentral:
             o["status"] = "REGANDO" if o["waterings"] else "EN_ESPERA"
         return ops
 
+    WEATHER_AUTH_MAX_FAILS = 10
+
+    def _weather_auth_blocked(self, ip: str) -> bool:
+        now = time.time()
+        with self.lock:
+            fails = getattr(self, "_weather_auth_fails", None)
+            if fails is None:
+                fails = self._weather_auth_fails = {}
+            recent = [t for t in fails.get(ip, []) if now - t < 60]
+            if recent:
+                fails[ip] = recent
+            else:
+                fails.pop(ip, None)
+            return len(recent) >= self.WEATHER_AUTH_MAX_FAILS
+
+    def _weather_auth_failed(self, ip: str):
+        with self.lock:
+            fails = getattr(self, "_weather_auth_fails", None)
+            if fails is None:
+                fails = self._weather_auth_fails = {}
+            if ip not in fails and len(fails) >= 1000:
+                fails.pop(next(iter(fails)))
+            fails.setdefault(ip, []).append(time.time())
+
     @staticmethod
     def _check_weather_token(headers) -> tuple:
         """Las notificaciones de WM_W exigen el secreto compartido WM_WEATHER_TOKEN.
@@ -2505,6 +2641,8 @@ class WMCentral:
                         return
                     if len(parts) < 2 or parts[0] != "api":
                         return self._send_json(404, {"status": "not_found", "msg": "Recurso no encontrado"})
+                    if parts == ["api", "weather", "auth"]:
+                        return self._weather_auth_check()
                     res = parts[1]
                     with central_self.lock:
                         if res == "status" and len(parts) == 2:
@@ -2746,6 +2884,27 @@ class WMCentral:
                     "status": "ok" if done else "denied", "ws": ws_id, "station_status": new_status,
                     "msg": "" if done else ("No se pudo bloquear la estación" if action == "block" else
                                             "No se pudo activar la estación (desconectada, revocada o no operativa)")})
+
+            def _weather_auth_check(self):
+                """GET /api/weather/auth (cabecera X-Weather-Token): comprueba el token de WM_W SIN efectos
+                secundarios: no cuenta como información meteorológica recibida (weather_feed_seen), no cambia
+                alertas, climas ni estados de las WS. Lo usa deploy/lab.sh antes de dar WM_W por operativo.
+                Límite: WEATHER_AUTH_MAX_FAILS fallos por IP y minuto (429 después); fallos auditados."""
+                ip, note = self._origin()
+                if central_self._weather_auth_blocked(ip):
+                    return self._send_json(429, {"status": "too_many_requests",
+                                                 "msg": "Demasiadas comprobaciones fallidas: espere un minuto"})
+                code, msg = central_self._check_weather_token(self.headers)
+                if code:
+                    if code == 401:
+                        central_self._weather_auth_failed(ip)
+                    central_self._audit_throttled(
+                        "WM_W", ip, "WEATHER_AUTH_CHECK_FAILED", f"HTTP {code}",
+                        f"Comprobación del token de WM_W FALLIDA: {msg}" + (f" | {note}" if note else ""))
+                    return self._send_json(code, {"status": "unauthorized" if code == 401 else "disabled",
+                                                  "valid": False, "msg": msg})
+                return self._send_json(200, {"status": "ok", "valid": True,
+                                             "msg": "Token de WM_W aceptado por Central"})
 
             def _weather_error_request(self):
                 code, msg = central_self._check_weather_token(self.headers)

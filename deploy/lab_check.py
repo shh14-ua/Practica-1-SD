@@ -13,6 +13,14 @@ Ayudante de deploy/lab.sh. Se ejecuta DENTRO de la imagen wm_app (no requiere he
   check-kafka BOOTSTRAP               Metadatos reales del broker: debe anunciar BOOTSTRAP.
       Los fallos de conexión se clasifican: [TIMEOUT] (la red suele bloquear el puerto), [RECHAZADA]
       (servicio detenido), [DNS], [RED], [TLS], [CERTIFICADO] (nunca se continúa) y [HTTP].
+  check-weather-token URL_API         Comprueba el token de WM_W (leído de la ENTRADA ESTÁNDAR, nunca de un
+      argumento) con GET URL_API/api/weather/auth: solo lectura, sin efectos en Central. Salida: 0 aceptado,
+      1 red, 5 RECHAZADO (no coincide con Central), 6 Central sin token configurado, 7 Central sin la
+      comprobación (versión anterior: se valida con las notificaciones reales de WM_W).
+  check-stations URL_API WS-01,WS-02  Estado operativo según API_Central (solo lectura): una línea por WS
+      "WS-NN OPERATIVA|SIN_ENGINE|SIN_MONITOR|NO_EXISTE estado | motivo".
+  check-egress                        ¿Sale este PC por un puerto estándar (443)? Distingue "la red bloquea
+      los puertos de AWS" de "no hay red".
   busy-ports PUERTO...                Imprime los puertos locales (127.0.0.1) que ya tienen algo escuchando.
   gen-cities ESTACIONES SALIDA N [--reset]
       Genera el fichero de ciudades de WM_W (JSON {"WS-01": "Madrid", ...}) para WS-01..WS-N a partir
@@ -219,6 +227,70 @@ def cmd_check_kafka(bootstrap):
     return 0
 
 
+def cmd_check_weather_token(api_url):
+    label = "Token de WM_W (WM_WEATHER_TOKEN) en Central"
+    token = sys.stdin.readline().strip()
+    if not token:
+        print(f"  {label}: FALTA (./deploy/lab.sh setup pc1)")
+        return 5
+    req = urllib.request.Request(api_url.rstrip("/") + "/api/weather/auth", headers={"X-Weather-Token": token})
+    try:
+        with urllib.request.urlopen(req, timeout=NET_TIMEOUT) as r:
+            print(f"  {label}: ACEPTADO (HTTP {r.status}; comprobación sin efectos en Central)")
+            return 0
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            print(f"  {label}: RECHAZADO (HTTP 401): no coincide con el de Central. "
+                  f"Corríjalo con ./deploy/lab.sh setup pc1 --token (pida el valor a quien administra AWS)")
+            return 5
+        if exc.code == 503:
+            print(f"  {label}: Central NO tiene WM_WEATHER_TOKEN configurado (HTTP 503): hay que configurarlo en AWS")
+            return 6
+        if exc.code in (404, 405):
+            print(f"  {label}: no verificable de antemano (Central sin /api/weather/auth); se comprobará con "
+                  f"las notificaciones reales de WM_W")
+            return 7
+        if exc.code == 429:
+            print(f"  {label}: demasiadas comprobaciones fallidas (HTTP 429): espere un minuto")
+            return 5
+        return fail(label, exc)
+    except Exception as exc:
+        return fail(label, exc)
+
+
+def cmd_check_stations(api_url, ids):
+    try:
+        with urllib.request.urlopen(api_url.rstrip("/") + "/api/stations", timeout=NET_TIMEOUT) as r:
+            stations = {str(s.get("id", "")).upper(): s for s in json.loads(r.read().decode("utf-8"))
+                        if isinstance(s, dict)}
+    except Exception as exc:
+        return fail(f"API_Central {api_url}", exc)
+    for ws in [x.strip().upper() for x in ids.split(",") if x.strip()]:
+        st = stations.get(ws)
+        if not st:
+            state, detail = "NO_EXISTE", "Central no conoce la estación"
+        elif not st.get("monitor_connected"):
+            state, detail = "SIN_MONITOR", str(st.get("status") or "")
+        elif not st.get("engine_ok"):
+            state, detail = "SIN_ENGINE", str(st.get("engine_reason") or st.get("status") or "")
+        else:
+            state, detail = "OPERATIVA", str(st.get("status") or "")
+        print(f"{ws} {state} {detail[:100]}")
+    return 0
+
+
+def cmd_check_egress():
+    probe = tcp_probe("api.openweathermap.org", 443)
+    if probe is None:
+        print("  Salida a Internet por el puerto estándar 443: correcta. Si los puertos de AWS dan [TIMEOUT], "
+              "la RED de este PC los bloquea (habitual en eduroam): use otra red (cable del laboratorio o "
+              "punto de acceso del móvil).")
+        return 0
+    cat, why = classify(probe)
+    print(f"  Salida a Internet por el puerto 443: FALLO [{cat}]: este PC no tiene salida a Internet ({why}).")
+    return 1
+
+
 def cmd_busy_ports(*ports):
     """Se ejecuta en la red 'host' de Docker: ve los puertos de los contenedores de esa red, también
     con Docker Desktop (donde la red 'host' es la de su máquina virtual y no la del sistema)."""
@@ -309,6 +381,8 @@ COMMANDS = {
     "fetch-cert": cmd_fetch_cert, "verify-cert": cmd_verify_cert, "check-tls": cmd_check_tls,
     "check-https": cmd_check_https, "check-http": cmd_check_http, "check-kafka": cmd_check_kafka,
     "gen-cities": cmd_gen_cities, "busy-ports": cmd_busy_ports,
+    "check-weather-token": cmd_check_weather_token, "check-stations": cmd_check_stations,
+    "check-egress": cmd_check_egress,
 }
 
 if __name__ == "__main__":

@@ -8,9 +8,15 @@ Funcionalidades:
   - Endpoint de verificación de credenciales para consumo por parte de WM_Central.
   - Persistencia de estaciones registradas en base de datos SQLite (registry.db).
   - Interfaz de consola interactiva para el administrador.
+  - Recuperación de la identidad de una estación YA registrada desde un equipo nuevo (PCs del laboratorio
+    que se borran al apagarse) mediante la frase de recuperación del equipo: Registry guarda solo un
+    verificador scrypt de la frase; la recuperación emite una credencial (token caducable) nueva e invalida
+    la anterior. Auditada y con límite de intentos fallidos.
 """
 
 import argparse
+import getpass
+import hashlib
 import hmac
 import http.server
 import json
@@ -22,6 +28,7 @@ import ssl
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime
 from typing import Dict, Any, Optional
 
@@ -61,6 +68,38 @@ class RegistryDatabase:
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(registry_stations)")}
             if "expires_at" not in cols:
                 self.conn.execute("ALTER TABLE registry_stations ADD COLUMN expires_at TEXT")
+            # Recuperación de identidad (migración aditiva: no se borra ni se modifica ninguna fila existente).
+            #   epoch      número de recuperaciones/transferencias de la identidad (las renovaciones no lo cambian)
+            #   holder     equipo que recuperó la identidad por última vez (identificador no secreto)
+            if "epoch" not in cols:
+                self.conn.execute("ALTER TABLE registry_stations ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0")
+            if "holder" not in cols:
+                self.conn.execute("ALTER TABLE registry_stations ADD COLUMN holder TEXT")
+            if "recovered_at" not in cols:
+                self.conn.execute("ALTER TABLE registry_stations ADD COLUMN recovered_at TEXT")
+            # Verificador de la frase de recuperación del equipo (una sola fila). Nunca se guarda la frase.
+            self.conn.execute("""
+                CREATE TABLE IF NOT EXISTS registry_recovery (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    kdf TEXT NOT NULL,
+                    salt TEXT NOT NULL,
+                    verifier TEXT NOT NULL,
+                    set_at TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1
+                )
+            """)
+            # Auditoría del Registry (sin secretos: nunca credenciales ni frases)
+            self.conn.execute("""
+                CREATE TABLE IF NOT EXISTS registry_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    ws_id TEXT,
+                    ip TEXT,
+                    holder TEXT,
+                    detail TEXT
+                )
+            """)
 
     def _new_expiry_iso(self) -> str:
         from datetime import timedelta
@@ -158,13 +197,15 @@ class RegistryDatabase:
                 data["expired"] = self._is_expired(data.get("expires_at"))
                 if not include_credential:
                     data.pop("credential", None)
+                    data.pop("holder", None)
                 return data
         return None
 
     def list_stations(self, include_credential: bool = False) -> list:
         with self.lock:
             rows = self.conn.execute(
-                "SELECT id, location, credential, registered_at, expires_at, status FROM registry_stations ORDER BY id"
+                "SELECT id, location, credential, registered_at, expires_at, status, epoch, recovered_at "
+                "FROM registry_stations ORDER BY id"
             ).fetchall()
             result = []
             for r in rows:
@@ -198,6 +239,188 @@ class RegistryDatabase:
 
     def verify_credential(self, ws_id: str, credential: str) -> bool:
         return self.check_credential(ws_id, credential) == "VALID"
+
+    def get_epoch(self, ws_id: str) -> int:
+        with self.lock:
+            row = self.conn.execute("SELECT epoch FROM registry_stations WHERE id = ?",
+                                    (ws_id.strip().upper(),)).fetchone()
+        return int(row["epoch"] or 0) if row else 0
+
+    # ------------------------------------------------------------------------------------------
+    # Auditoría del Registry
+    # ------------------------------------------------------------------------------------------
+    def audit(self, event: str, ws_id: Optional[str] = None, ip: Optional[str] = None,
+              holder: Optional[str] = None, detail: str = ""):
+        with self.lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO registry_audit (ts, event, ws_id, ip, holder, detail) VALUES (?, ?, ?, ?, ?, ?)",
+                (datetime.now().isoformat(timespec="seconds"), event, ws_id, ip, holder, detail[:300])
+            )
+
+    def list_audit(self, limit: int = 50) -> list:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT ts, event, ws_id, ip, holder, detail FROM registry_audit ORDER BY id DESC LIMIT ?",
+                (max(1, int(limit)),)
+            ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    # ------------------------------------------------------------------------------------------
+    # Frase de recuperación del equipo
+    #   Verificador: scrypt(NFC(frase), sal aleatoria de 16 bytes, N=2^14, r=8, p=1, 32 bytes).
+    #   Solo el administrador la fija o la cambia (orden local --set-recovery-passphrase); la API REST
+    #   únicamente la comprueba. Cambiarla invalida la anterior al instante.
+    # ------------------------------------------------------------------------------------------
+    RECOVERY_MIN_LEN = 16
+    SCRYPT_PARAMS = {"n": 2 ** 14, "r": 8, "p": 1}
+
+    @classmethod
+    def _passphrase_bytes(cls, passphrase: str) -> bytes:
+        # NFC: la misma frase escrita con teclados/sistemas distintos produce los mismos bytes
+        return unicodedata.normalize("NFC", passphrase or "").encode("utf-8")
+
+    @classmethod
+    def _scrypt(cls, passphrase: str, salt: bytes, params: Dict[str, int]) -> bytes:
+        return hashlib.scrypt(cls._passphrase_bytes(passphrase), salt=salt, n=params["n"], r=params["r"],
+                              p=params["p"], dklen=32, maxmem=64 * 1024 * 1024)
+
+    def set_recovery_passphrase(self, passphrase: str, actor: str = "admin-local"):
+        if len(passphrase or "") < self.RECOVERY_MIN_LEN:
+            raise ValueError(f"la frase de recuperación debe tener al menos {self.RECOVERY_MIN_LEN} caracteres")
+        salt = os.urandom(16)
+        params = dict(self.SCRYPT_PARAMS)
+        verifier = self._scrypt(passphrase, salt, params).hex()
+        kdf = f"scrypt:n={params['n']},r={params['r']},p={params['p']}"
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.lock, self.conn:
+            replaced = self.conn.execute("SELECT 1 FROM registry_recovery WHERE id = 1").fetchone() is not None
+            self.conn.execute(
+                "INSERT INTO registry_recovery (id, kdf, salt, verifier, set_at, enabled) VALUES (1, ?, ?, ?, ?, 1) "
+                "ON CONFLICT(id) DO UPDATE SET kdf = excluded.kdf, salt = excluded.salt, "
+                "verifier = excluded.verifier, set_at = excluded.set_at, enabled = 1",
+                (kdf, salt.hex(), verifier, now)
+            )
+        self.audit("RECOVERY_PASSPHRASE_CHANGED" if replaced else "RECOVERY_PASSPHRASE_SET", ip=actor,
+                   detail="Frase de recuperación " + ("sustituida (la anterior deja de valer)" if replaced
+                                                      else "establecida"))
+
+    def disable_recovery(self, actor: str = "admin-local") -> bool:
+        with self.lock, self.conn:
+            cur = self.conn.execute("UPDATE registry_recovery SET enabled = 0 WHERE id = 1 AND enabled = 1")
+            changed = cur.rowcount > 0
+        if changed:
+            self.audit("RECOVERY_DISABLED", ip=actor, detail="Recuperación por frase deshabilitada")
+        return changed
+
+    def recovery_status(self) -> Dict[str, Any]:
+        with self.lock:
+            row = self.conn.execute("SELECT set_at, enabled FROM registry_recovery WHERE id = 1").fetchone()
+        return {"enabled": bool(row and row["enabled"]), "set_at": row["set_at"] if row else None}
+
+    def check_passphrase(self, passphrase: str) -> Optional[bool]:
+        """True/False según la frase; None si la recuperación no está configurada o está deshabilitada."""
+        with self.lock:
+            row = self.conn.execute("SELECT kdf, salt, verifier, enabled FROM registry_recovery WHERE id = 1").fetchone()
+        if not row or not row["enabled"]:
+            return None
+        try:
+            params = {k: int(v) for k, v in (kv.split("=") for kv in row["kdf"].split(":", 1)[1].split(","))}
+            candidate = self._scrypt(passphrase or "", bytes.fromhex(row["salt"]), params)
+        except (ValueError, KeyError, IndexError):
+            return False
+        return hmac.compare_digest(candidate, bytes.fromhex(row["verifier"]))
+
+    def recover_station(self, ws_id: str, holder: str, transfer: bool = False) -> Dict[str, Any]:
+        """Emite una credencial nueva para una estación YA registrada (la frase ya se ha comprobado).
+        No crea estaciones ni reactiva bajas. Si el token vigente pertenece a otro equipo (identidad
+        posiblemente en uso), exige transfer=True. La credencial anterior deja de ser válida al instante
+        y 'epoch' aumenta: Central cierra la sesión del Monitor anterior y le responde TRANSFERRED."""
+        clean_id = ws_id.strip().upper()
+        with self.lock, self.conn:
+            row = self.conn.execute("SELECT * FROM registry_stations WHERE id = ?", (clean_id,)).fetchone()
+            if not row:
+                return {"id": clean_id, "result": "NOT_REGISTERED"}
+            if row["status"] != "ACTIVE":
+                return {"id": clean_id, "result": "INACTIVE"}
+            token_live = not self._is_expired(row["expires_at"]) and bool(row["expires_at"])
+            other_holder = (row["holder"] or "") != holder
+            in_use = token_live and other_holder
+            if in_use and not transfer:
+                return {"id": clean_id, "result": "IN_USE", "expires_at": row["expires_at"]}
+            credential = generate_credential(prefix=f"CRED-{clean_id}")
+            expires_at = self._new_expiry_iso()
+            epoch = int(row["epoch"] or 0) + 1
+            now = datetime.now().isoformat(timespec="seconds")
+            self.conn.execute(
+                "UPDATE registry_stations SET credential = ?, expires_at = ?, epoch = ?, holder = ?, "
+                "recovered_at = ? WHERE id = ?",
+                (credential, expires_at, epoch, holder, now, clean_id)
+            )
+        return {"id": clean_id, "result": "TRANSFERRED" if in_use else "RECOVERED", "credential": credential,
+                "expires_at": expires_at, "epoch": epoch, "location": row["location"]}
+
+
+class RecoveryRateLimiter:
+    """Límite de intentos fallidos de la frase de recuperación (en memoria).
+    - Por IP: MAX_PER_IP fallos en WINDOW s bloquean esa IP hasta que el fallo más antiguo sale de la ventana.
+    - Global: MAX_GLOBAL fallos en WINDOW s (de cualquier IP) bloquean toda recuperación (fuerza bruta
+      distribuida). Solo afecta a la recuperación: alta, renovación, verificación y Central siguen igual.
+    Un acierto limpia los fallos de esa IP."""
+    WINDOW = 15 * 60
+    MAX_PER_IP = 5
+    MAX_GLOBAL = 20
+
+    def __init__(self, window: Optional[float] = None, max_per_ip: Optional[int] = None,
+                 max_global: Optional[int] = None):
+        self.window = window or self.WINDOW
+        self.max_per_ip = max_per_ip or self.MAX_PER_IP
+        self.max_global = max_global or self.MAX_GLOBAL
+        self._fails: Dict[str, list] = {}
+        self._lock = threading.Lock()
+
+    def _prune(self, now: float):
+        for ip in list(self._fails):
+            self._fails[ip] = [t for t in self._fails[ip] if now - t < self.window]
+            if not self._fails[ip]:
+                del self._fails[ip]
+
+    def retry_after(self, ip: str) -> int:
+        """Segundos hasta poder reintentar (0 = permitido)."""
+        now = time.time()
+        with self._lock:
+            self._prune(now)
+            mine = self._fails.get(ip, [])
+            waits = []
+            if len(mine) >= self.max_per_ip:
+                waits.append(self.window - (now - mine[-self.max_per_ip]))
+            everyone = sorted(t for lst in self._fails.values() for t in lst)
+            if len(everyone) >= self.max_global:
+                waits.append(self.window - (now - everyone[-self.max_global]))
+            return int(max(waits)) + 1 if waits else 0
+
+    def failure(self, ip: str):
+        with self._lock:
+            if ip not in self._fails and len(self._fails) >= 10000:
+                self._fails.pop(next(iter(self._fails)))
+            self._fails.setdefault(ip, []).append(time.time())
+
+    def should_report(self, ip: str, interval: float = 60.0) -> bool:
+        """True como máximo una vez cada 'interval' s por IP (auditoría de peticiones bloqueadas)."""
+        now = time.time()
+        with self._lock:
+            reported = getattr(self, "_reported", None)
+            if reported is None:
+                reported = self._reported = {}
+            if now - reported.get(ip, 0.0) < interval:
+                return False
+            if ip not in reported and len(reported) >= 10000:
+                reported.pop(next(iter(reported)))
+            reported[ip] = now
+            return True
+
+    def success(self, ip: str):
+        with self._lock:
+            self._fails.pop(ip, None)
 
 
 class RegistryRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -241,6 +464,9 @@ class RegistryRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"status": "ok", "station": st})
             else:
                 self._send_json(404, {"status": "error", "message": f"Estación '{ws_id}' no encontrada"})
+        elif path in ("/api/recovery", "/recovery"):
+            # Solo indica si la recuperación por frase está disponible (nunca datos de la frase)
+            self._send_json(200, {"status": "ok", **reg.db.recovery_status()})
         elif path in ("", "/"):
             self._send_json(200, {
                 "service": "WM_Registry",
@@ -252,7 +478,9 @@ class RegistryRequestHandler(http.server.BaseHTTPRequestHandler):
                     "GET    /api/stations     - Listar estaciones registradas (sin credenciales)",
                     "GET    /api/stations/:id - Consultar una estación",
                     "DELETE /api/stations/:id - Baja de una estación (cuerpo: credential actual)",
-                    "POST   /api/verify       - Verificar credencial (id, credential)"
+                    "POST   /api/verify       - Verificar credencial (id, credential)",
+                    "GET    /api/recovery     - ¿Está disponible la recuperación por frase?",
+                    "POST   /api/recover      - Recuperar estaciones registradas (ids, passphrase, holder, transfer_ids)"
                 ]
             })
         else:
@@ -304,14 +532,18 @@ class RegistryRequestHandler(http.server.BaseHTTPRequestHandler):
         result = reg.db.register_station(ws_id, location, presented_credential=presented)
         client_ip = self._client_ip()
         if result.get("forbidden"):
+            reg.db.audit("RENEW_REJECTED", ws_id, client_ip, detail="Ya registrada y sin credencial actual válida")
             reg.log(f"Alta/renovación RECHAZADA para {ws_id} desde {client_ip}: ya registrada y sin credencial actual válida.")
             self._send_json(403, {
                 "status": "error",
                 "message": (f"La estación {ws_id} ya está registrada. Para renovar su credencial debe presentar "
-                            f"la credencial actual. Si se ha perdido, solicite la baja administrativa en WM_Registry.")
+                            f"la credencial actual. Si se ha perdido, recupere la estación con la frase de "
+                            f"recuperación del equipo (deploy/lab.sh recover).")
             })
             return
 
+        reg.db.audit("REGISTERED" if result["created"] else "RENEWED", ws_id, client_ip,
+                     detail=f"Ubicación: {location}")
         if result["created"]:
             reg.log(f"Alta procesada para estación {ws_id} ({location}) desde {client_ip}. Credencial emitida.")
             message = f"Estación {ws_id} dada de alta con éxito en el Registro"
@@ -319,6 +551,86 @@ class RegistryRequestHandler(http.server.BaseHTTPRequestHandler):
             reg.log(f"Credencial RENOVADA para estación {ws_id} ({location}) desde {client_ip}.")
             message = f"Credencial de la estación {ws_id} renovada. La anterior deja de ser válida"
         self._send_json(201 if result["created"] else 200, {"status": "ok", "message": message, "data": result})
+
+    HOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    MAX_RECOVER_IDS = 99
+
+    def _handle_recover(self, data: Dict[str, Any]):
+        """POST /api/recover {"ids": ["WS-01", ...], "passphrase": "...", "holder": "equipo",
+                              "transfer_ids": ["WS-03"]}
+        Recupera estaciones YA registradas: emite credenciales nuevas (tokens caducables) e invalida las
+        anteriores. Nunca crea estaciones (el alta sigue siendo la del Monitor) ni las reactiva.
+        Respuestas: 200 con un resultado por estación (RECOVERED, TRANSFERRED, IN_USE, NOT_REGISTERED,
+        INACTIVE); 401 frase incorrecta; 429 demasiados intentos; 503 recuperación no configurada."""
+        reg = self.server_instance
+        client_ip = self._client_ip()
+        raw_ids = data.get("ids", data.get("id"))
+        ids = raw_ids if isinstance(raw_ids, list) else [raw_ids] if raw_ids else []
+        ids = [str(x or "").strip().upper() for x in ids]
+        holder = str(data.get("holder") or "").strip()
+        transfer_raw = data.get("transfer_ids") or []
+        passphrase = data.get("passphrase")
+        if not ids or len(ids) > self.MAX_RECOVER_IDS or not all(STATION_ID_RE.fullmatch(x) for x in ids):
+            self._send_json(400, {"status": "error",
+                                  "message": "'ids' debe ser una lista de 1 a 99 identificadores WS-NN"})
+            return
+        if not self.HOLDER_RE.fullmatch(holder):
+            self._send_json(400, {"status": "error",
+                                  "message": "'holder' (identificador del equipo) obligatorio: letras, dígitos, '.', '_' o '-'"})
+            return
+        if not isinstance(transfer_raw, list) or not isinstance(passphrase, str) or not passphrase:
+            self._send_json(400, {"status": "error", "message": "Campos 'passphrase' (texto) y 'transfer_ids' (lista) no válidos"})
+            return
+        transfer = {str(x or "").strip().upper() for x in transfer_raw}
+
+        wait = reg.recovery_limiter.retry_after(client_ip)
+        if wait:
+            # Se audita como máximo una vez por minuto e IP (un atacante no puede llenar la base de datos)
+            if reg.recovery_limiter.should_report(client_ip):
+                reg.db.audit("RECOVERY_THROTTLED", ",".join(ids)[:120], client_ip, holder,
+                             f"Recuperación bloqueada temporalmente por intentos fallidos ({wait} s)")
+                reg.log(f"Recuperación BLOQUEADA desde {client_ip}: demasiados intentos fallidos (reintentar en {wait} s).")
+            self.send_response(429)
+            payload = json.dumps({"status": "error", "retry_after": wait,
+                                  "message": f"Demasiados intentos fallidos. Espere {wait} s."}).encode("utf-8")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Retry-After", str(wait))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        ok = reg.db.check_passphrase(passphrase)
+        if ok is None:
+            reg.db.audit("RECOVERY_UNAVAILABLE", ",".join(ids)[:120], client_ip, holder,
+                         "Recuperación por frase no configurada o deshabilitada")
+            self._send_json(503, {"status": "error",
+                                  "message": "Recuperación por frase no configurada en WM_Registry (la establece el administrador)"})
+            return
+        if not ok:
+            reg.recovery_limiter.failure(client_ip)
+            reg.db.audit("RECOVERY_FAILED", ",".join(ids)[:120], client_ip, holder, "Frase de recuperación incorrecta")
+            reg.log(f"Recuperación RECHAZADA desde {client_ip} ({', '.join(ids)}): frase incorrecta.")
+            self._send_json(401, {"status": "error", "message": "Frase de recuperación incorrecta"})
+            return
+        reg.recovery_limiter.success(client_ip)
+
+        results = []
+        for ws_id in dict.fromkeys(ids):
+            res = reg.db.recover_station(ws_id, holder, transfer=ws_id in transfer)
+            outcome = res["result"]
+            if outcome in ("RECOVERED", "TRANSFERRED"):
+                reg.db.audit("IDENTITY_" + outcome, ws_id, client_ip, holder,
+                             f"Credencial nueva emitida (epoch {res['epoch']}); la anterior deja de ser válida")
+                reg.log(f"Identidad de {ws_id} {'TRANSFERIDA' if outcome == 'TRANSFERRED' else 'RECUPERADA'} "
+                        f"desde {client_ip} (equipo {holder}, epoch {res['epoch']}). Credencial anterior invalidada.")
+            elif outcome == "IN_USE":
+                reg.db.audit("RECOVERY_IN_USE", ws_id, client_ip, holder,
+                             "Identidad en uso por otro equipo: se requiere confirmar la transferencia")
+            else:
+                reg.db.audit("RECOVERY_REFUSED", ws_id, client_ip, holder, f"Motivo: {outcome}")
+            results.append(res)
+        self._send_json(200, {"status": "ok", "results": results})
 
     def do_POST(self):
         reg = self.server_instance
@@ -331,6 +643,10 @@ class RegistryRequestHandler(http.server.BaseHTTPRequestHandler):
         # Alta de estación: POST /api/stations
         if path in ("/api/stations", "/stations", "/api/register"):
             self._handle_register(data)
+
+        # Recuperación de estaciones registradas con la frase del equipo: POST /api/recover
+        elif path in ("/api/recover", "/recover"):
+            self._handle_recover(data)
 
         # Verificación de credencial: POST /api/verify
         elif path in ("/api/verify", "/verify"):
@@ -351,7 +667,10 @@ class RegistryRequestHandler(http.server.BaseHTTPRequestHandler):
                 # distinguir un token caducado (renovable por la WS) de una credencial inválida
                 "reason": reason,
                 "ws_id": ws_id,
-                "location": st["location"] if st else None
+                "location": st["location"] if st else None,
+                # Número de recuperaciones/transferencias de la identidad (dato no secreto): Central lo usa
+                # para invalidar la sesión de un Monitor cuya identidad se ha transferido a otro equipo
+                "epoch": int(st.get("epoch") or 0) if st else None
             })
         else:
             self._send_json(404, {"status": "error", "message": "Endpoint no encontrado"})
@@ -379,6 +698,8 @@ class RegistryRequestHandler(http.server.BaseHTTPRequestHandler):
             ws_id = path.split("/")[-1].upper()
             outcome = reg.db.unregister_station(ws_id, presented_credential=str(data.get("credential") or ""))
             client_ip = self._client_ip()
+            reg.db.audit({"deleted": "UNREGISTERED", "forbidden": "UNREGISTER_REJECTED"}.get(outcome, "UNREGISTER_NOT_FOUND"),
+                         ws_id, client_ip)
             if outcome == "deleted":
                 reg.log(f"Baja procesada para la estación {ws_id} desde {client_ip}")
                 self._send_json(200, {"status": "ok", "message": f"Estación {ws_id} dada de baja del Registro"})
@@ -489,6 +810,7 @@ class WMRegistry:
         default_ttl = int(os.getenv("WM_REGISTRY_TOKEN_TTL", "3600") or "3600")
         self.token_ttl = token_ttl if token_ttl is not None else default_ttl
         self.db = RegistryDatabase(db_path, token_ttl=self.token_ttl)
+        self.recovery_limiter = RecoveryRateLimiter()
         self.running = True
 
         # Configuración SSL/TLS
@@ -564,7 +886,7 @@ class WMRegistry:
         print("    l               -> Listar estaciones registradas")
         print("    r <ID> [ubic]   -> Dar de alta una estación (ej: r WS-01 Madrid)")
         print("    d <ID>          -> Dar de baja una estación (ej: d WS-01)")
-        print("    c <ID>          -> Consultar credencial de una estación")
+        print("    c <ID>          -> Consultar la credencial completa de una estación (dato secreto)")
         print("    q               -> Salir")
         print("=" * 60 + "\n")
 
@@ -583,7 +905,9 @@ class WMRegistry:
                     print(f"\n--- Estaciones registradas ({len(stations)}) ---")
                     for s in stations:
                         exp_str = f"Caduca: {s.get('expires_at') or '—'}" + (" [CADUCADO]" if s.get("expired") else "")
-                        print(f"  • ID: {s['id']:<8} | Ubicación: {s['location']:<20} | Credencial: {s['credential']} | {exp_str} | Estado: {s['status']}")
+                        # Listado general con la credencial enmascarada (la consola queda en 'docker logs');
+                        # la completa solo con 'c <ID>'
+                        print(f"  • ID: {s['id']:<8} | Ubicación: {s['location']:<20} | Credencial: {mask_credential(s['credential'])} | {exp_str} | Estado: {s['status']}")
                     print()
                 elif cmd == "r" and len(parts) >= 2:
                     ws_id = parts[1].upper()
@@ -600,6 +924,7 @@ class WMRegistry:
                     ws_id = parts[1].upper()
                     st = self.db.get_station(ws_id, include_credential=True)
                     if st:
+                        print("[AVISO] Credencial secreta: no la comparta ni la deje en capturas.")
                         print(f"Estación: {st['id']} | Ubicación: {st['location']} | Credencial: {st['credential']} | Caduca: {st.get('expires_at') or '—'}")
                     else:
                         print(f"Estación {ws_id} no encontrada.")
@@ -610,6 +935,54 @@ class WMRegistry:
                     print("Comando no reconocido. Use 'l', 'r <ID> [ubic]', 'd <ID>', 'c <ID>', 'q'.")
             except Exception as e:
                 print(f"Error procesando comando: {e}")
+
+
+def mask_credential(value: str) -> str:
+    """Credencial reconocible pero inservible: prefijo CRED-WS-NN y últimos 4 caracteres."""
+    if not value:
+        return "—"
+    head = value[:len("CRED-WS-00-")] if value.startswith("CRED-") else ""
+    return f"{head}****{value[-4:]}" if len(value) > len(head) + 8 else "****"
+
+
+def read_new_passphrase() -> str:
+    """Frase nueva: por terminal sin eco y dos veces; sin terminal, primera línea de la entrada estándar
+    (para automatizar; nunca como argumento, que quedaría en el historial y en la lista de procesos)."""
+    if sys.stdin.isatty():
+        first = getpass.getpass("Nueva frase de recuperación del equipo (no se mostrará): ")
+        if getpass.getpass("Repita la frase: ") != first:
+            raise ValueError("las dos frases no coinciden")
+        return first
+    line = sys.stdin.readline()
+    if not line:
+        raise ValueError("no se recibió la frase")
+    return line.rstrip("\r\n")
+
+
+def admin_command(args) -> int:
+    db = RegistryDatabase(args.db)
+    try:
+        if args.set_recovery_passphrase:
+            db.set_recovery_passphrase(read_new_passphrase())
+            print("[WM_REGISTRY] Frase de recuperación establecida (solo se guarda su verificador scrypt). "
+                  "Las credenciales vigentes de las estaciones no cambian.")
+        elif args.disable_recovery:
+            changed = db.disable_recovery()
+            print("[WM_REGISTRY] Recuperación por frase " + ("DESHABILITADA." if changed else "ya estaba deshabilitada."))
+        elif args.recovery_status:
+            st = db.recovery_status()
+            print(f"[WM_REGISTRY] Recuperación por frase: {'HABILITADA' if st['enabled'] else 'NO disponible'}"
+                  + (f" (frase establecida el {st['set_at']})" if st["set_at"] else ""))
+        else:
+            for ev in db.list_audit(args.audit):
+                print(f"{ev['ts']}  {ev['event']:<28} {ev['ws_id'] or '-':<10} {ev['ip'] or '-':<16} "
+                      f"{ev['holder'] or '-':<24} {ev['detail'] or ''}")
+        return 0
+    except (ValueError, KeyboardInterrupt, EOFError) as exc:
+        print(f"[WM_REGISTRY] ERROR: {exc or 'cancelado'}. No se ha modificado nada.", file=sys.stderr)
+        return 1
+    finally:
+        db.conn.close()
 
 
 def main():
@@ -623,7 +996,20 @@ def main():
                              "(ej: 192.168.1.20,registry.miapp.com). También: $WM_REGISTRY_SAN")
     parser.add_argument("--token-ttl", type=int, default=None,
                         help="Tiempo de validez en segundos de las credenciales/tokens emitidos (por defecto 3600 o $WM_REGISTRY_TOKEN_TTL)")
+    admin = parser.add_argument_group(
+        "administración de la recuperación (orden local: se ejecuta, actúa sobre --db y termina; no arranca el servidor)")
+    admin.add_argument("--set-recovery-passphrase", action="store_true",
+                       help="Establece o cambia la frase de recuperación del equipo (se pide dos veces sin eco; "
+                            "la anterior deja de valer)")
+    admin.add_argument("--disable-recovery", action="store_true",
+                       help="Deshabilita la recuperación por frase (p. ej. si se ha comprometido)")
+    admin.add_argument("--recovery-status", action="store_true", help="Indica si la recuperación está disponible")
+    admin.add_argument("--audit", type=int, metavar="N", default=None,
+                       help="Muestra los últimos N eventos de auditoría del Registry")
     args = parser.parse_args()
+
+    if args.set_recovery_passphrase or args.disable_recovery or args.recovery_status or args.audit is not None:
+        sys.exit(admin_command(args))
 
     registry = WMRegistry(port=args.port, db_path=args.db, cert_file=args.cert, key_file=args.key,
                           san=args.san.split(","), token_ttl=args.token_ttl)

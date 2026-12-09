@@ -80,6 +80,10 @@ class WSMonitor:
         self.credential: Optional[str] = self._load_credential()
         # Tras una baja voluntaria no se vuelve a dar de alta automáticamente (solo con la opción 'r')
         self.deregistered: bool = False
+        # True si Central indica que la identidad de esta WS se ha transferido a otro equipo (recuperación
+        # con la frase del equipo): no se reintenta automáticamente con la credencial sustituida. Si el
+        # fichero de credencial cambia (p. ej. 'deploy/lab.sh recover' en este equipo), se usa la nueva.
+        self.transferred: bool = False
 
         # Clave simétrica única asignada por WM_Central tras autenticación (Release 2)
         self.symmetric_key: Optional[str] = None
@@ -123,13 +127,20 @@ class WSMonitor:
             )
         return ssl.create_default_context(cafile=self.registry_ca)
 
-    def _load_credential(self) -> Optional[str]:
+    def _read_credential_file(self) -> Optional[str]:
         try:
             with open(self.cred_file, "r", encoding="utf-8") as f:
                 value = f.read().strip()
                 return value or None
         except OSError:
             return None
+
+    def _load_credential(self) -> Optional[str]:
+        value = self._read_credential_file()
+        # Último contenido del fichero conocido por este Monitor (leído o escrito por él): permite distinguir
+        # una credencial escrita por otro proceso (deploy/lab.sh recover) de un guardado propio fallido
+        self._cred_file_seen = value
+        return value
 
     def _save_credential(self, value: str):
         try:
@@ -141,8 +152,22 @@ class WSMonitor:
                 os.chmod(self.cred_file, 0o600)
             except OSError:
                 pass
+            self._cred_file_seen = value
         except OSError as exc:
             self.log(f"Aviso: no se pudo guardar la credencial en {self.cred_file} ({exc}).")
+
+    def _reload_credential_if_changed(self) -> bool:
+        """Si OTRO proceso ha escrito en el fichero una credencial distinta (recuperada en este equipo con
+        deploy/lab.sh recover), se adopta. Un guardado propio fallido no hace volver a una credencial antigua."""
+        current = self._read_credential_file()
+        if current and current != self.credential and current != getattr(self, "_cred_file_seen", None):
+            self._cred_file_seen = current
+            self.credential = current
+            self.transferred = False
+            self.log(f"Nueva credencial detectada en {self.cred_file} ({mask_secret(current)}): "
+                     f"se reanuda la autenticación en WM_Central.")
+            return True
+        return False
 
     def _delete_credential_file(self):
         try:
@@ -171,6 +196,9 @@ class WSMonitor:
         """Alta en WM_Registry por HTTPS (con validación de certificado).
         Si ya hay credencial se presenta para renovarla; el Registry emite una nueva."""
         self.log(f"Conectando a WM_Registry en {self.registry_url} vía HTTPS seguro...")
+        # El fichero es la referencia: puede contener una credencial recuperada en este equipo después
+        # de arrancar el Monitor (deploy/lab.sh recover)
+        self._reload_credential_if_changed()
         payload = {"id": self.ws_id, "location": self.location}
         if self.credential:
             payload["credential"] = self.credential
@@ -254,6 +282,14 @@ class WSMonitor:
             if self.central_sock is not None and self.symmetric_key is not None:
                 return True
 
+            if self.transferred:
+                if not self._reload_credential_if_changed():
+                    if not manual:
+                        return False
+                    self.log("La identidad de esta estación está transferida a otro equipo. Para recuperarla en "
+                             "este equipo: ./deploy/lab.sh recover (pide la frase de recuperación del equipo).")
+                    return False
+
             if self.key_revoked and not manual:
                 return False
 
@@ -306,6 +342,15 @@ class WSMonitor:
                             return False
                         self.log("Credencial renovada. Reintentando la autenticación en WM_Central...")
                         return self.ensure_central_connection(manual=manual, _renewed=True)
+                    if code == "TRANSFERRED":
+                        self.transferred = True
+                        self.symmetric_key = None
+                        self.central_blocked = True
+                        self._send_key_to_engine()  # CLEAR_KEY: el Engine deja de usar la clave anterior
+                        self.log("Central DENEGÓ la autenticación: la identidad de esta estación se ha TRANSFERIDO "
+                                 "a otro equipo. Este Monitor deja de prestar servicio y no reintenta "
+                                 "(para recuperarla aquí: ./deploy/lab.sh recover).")
+                        return False
                     if code == "REGISTRY_UNAVAILABLE":
                         self._log_throttled("auth_registry", "WM_Registry no responde: Central no puede verificar "
                                             "la credencial. Reintentando...")
@@ -624,6 +669,7 @@ class WSMonitor:
                     print(f"  • CA de Central:  {self.central_ca}")
                     print(f"  • Clave simétrica:{mask_secret(self.symmetric_key) if self.symmetric_key else 'Sin clave / Revocada'}")
                     print(f"  • Clave revocada: {'SÍ (Fuera de Servicio)' if self.key_revoked else 'NO'}")
+                    print(f"  • Identidad:      {'TRANSFERIDA a otro equipo (sin servicio)' if self.transferred else 'En este equipo'}")
                     print(f"  • Central Socket: {'Conectado' if self.central_sock else 'Desconectado'}")
                     print(f"  • Engine Socket:  {'Conectado' if self.engine_sock else 'Desconectado'}\n")
                 elif cmd == "q":

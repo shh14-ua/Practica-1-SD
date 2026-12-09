@@ -52,7 +52,7 @@ Sistema distribuido de gestión, supervisión y seguridad del riego en parques y
   Coordina el sistema, valida credenciales de `WM_Registry`, expone la API REST para el Front y para `WM_W`, entrega la clave simétrica única por estación, ejecuta la revocación/restauración de claves y mantiene el registro estructurado de auditoría en SQLite (`audit_log`) y fichero `audit.log`.
 
 - **WM_Registry (Registro Seguro HTTPS):**
-  Servidor HTTPS sobre puerto `5500` con certificados SSL. Ofrece endpoints REST (`/api/stations`, `/api/verify`) para que las estaciones se den de alta y obtengan de forma segura su credencial de acceso (`CRED-...`). Sin este paso, Central deniega la autenticación.
+  Servidor HTTPS sobre puerto `5500` con certificados SSL. Ofrece endpoints REST (`/api/stations`, `/api/verify`) para que las estaciones se den de alta y obtengan de forma segura su credencial de acceso (`CRED-...`). Sin este paso, Central deniega la autenticación. Además, `POST /api/recover` permite recuperar desde un PC nuevo la identidad de una estación ya registrada con la frase de recuperación del equipo (ver *Frase de recuperación del equipo*).
 
 - **Weather Control Office (WM_W):**
   Supervisa cada 4 segundos el clima de las ciudades de las estaciones conectándose a OpenWeather (`https://api.openweathermap.org/`). Si la temperatura baja de 0 ºC o hay lluvia, notifica a Central vía `API_Central` (`PUT /api/weather/{ws}`; la cancelación, con `DELETE /api/weather/{ws}/alert`). Central detiene el riego suavemente y la pasa a "FUERA DE SERVICIO". Cuando el clima vuelve a ser favorable, notifica la cancelación y la estación se restaura automáticamente. Incluye menú interactivo y fichero `ciudades.json` para cambiar ubicaciones en tiempo real sin reiniciar el sistema (conforme a los requisitos de evaluación).
@@ -210,64 +210,98 @@ Con la parte Cloud ya en marcha en AWS, cada PC del laboratorio se prepara y arr
 
 ### Procedimiento de sesión desde cero (PC nuevo, inicio y cierre)
 
-Antes de empezar: los dos PCs necesitan salida a internet hacia AWS por los puertos **9092** (Kafka) y **8080** (API_Central); el PC 2, además, por **5000** (Central TLS) y **5500** (Registry). Algunas redes (por ejemplo, **eduroam**) bloquean esos puertos: el síntoma es un `[TIMEOUT]` en las comprobaciones (ver *Problemas frecuentes*).
+Los PCs del laboratorio se borran al apagarse (repositorio, `.env`, Docker y credenciales). El procedimiento no depende del PC anterior ni de ninguna copia: cada sesión empieza con `git clone` y la **frase de recuperación del equipo** (ver *Frase de recuperación*).
+
+Antes de empezar: los dos PCs necesitan salida a internet hacia AWS por los puertos **9092** (Kafka) y **8080** (API_Central); el PC 2, además, por **5000** (Central TLS) y **5500** (Registry). Algunas redes (por ejemplo, **eduroam**) bloquean esos puertos: las comprobaciones lo indican con `[TIMEOUT]` y, si el puerto 443 sí sale, con el aviso *"la RED de este PC los bloquea"* (ver *Problemas frecuentes*).
 
 **Inicio de sesión: PC 1 (WM_W y operarios)**
 ```bash
-git clone https://github.com/shh14-ua/Practica-1-SD.git && cd Practica-1-SD    # o, si ya existe: git pull
-./deploy/lab.sh setup pc1            # 1.ª vez: imagen, WM_WEATHER_TOKEN y API key de OpenWeather (sin mostrarlos)
-./deploy/lab.sh pc1 up --fo 2 --ws 5 # comprueba la red, arranca y resume (las cantidades se recuerdan)
+git clone https://github.com/shh14-ua/Practica-1-SD.git && cd Practica-1-SD
+./deploy/lab.sh setup pc1                 # imagen, WM_WEATHER_TOKEN y API key de OpenWeather (sin mostrarlos);
+                                          # comprueba el token contra Central sin efectos (GET /api/weather/auth)
+./deploy/lab.sh pc1 up --fo 2 --ws 5      # comprueba red y token, arranca y resume
 ```
 
-**Inicio de sesión: PC 2 (estaciones)**. Descargue antes de Google Drive la última copia `.wmcred` (queda en `~/Descargas`).
+**Inicio de sesión: PC 2 (estaciones)**
 ```bash
-git clone https://github.com/shh14-ua/Practica-1-SD.git && cd Practica-1-SD    # o: git pull
-./deploy/lab.sh setup pc2            # 1.ª vez: imagen y certificados fijados; si faltan credenciales, ofrece restaurar
-./deploy/lab.sh pc2 up --ws 5        # comprueba red y credenciales (ofrece restaurar), arranca y resume
+git clone https://github.com/shh14-ua/Practica-1-SD.git && cd Practica-1-SD
+./deploy/lab.sh setup pc2                 # imagen, certificados fijados y RECUPERACIÓN de las estaciones registradas:
+                                          # pide la frase de recuperación (sin eco) una sola vez
+./deploy/lab.sh pc2 up --ws 5             # arranca WS-01..WS-05 y comprueba que Central las ve operativas
 ```
 
-Antes de arrancar, `pc2 up` pregunta a WM_Registry, con consultas de solo lectura, si cada credencial es la **vigente**.
-- Si alguna no lo es, ofrece restaurar la `.wmcred` más reciente; basta con pulsar Intro y escribir la contraseña.
-- Una estación que siga sin credencial vigente **no se arranca**, ni su Monitor ni su Engine. Las demás arrancan con normalidad.
+`setup pc2` pide a WM_Registry (HTTPS, certificado fijado) credenciales nuevas para las estaciones ya registradas que no tengan aquí su credencial vigente. Da igual cuántas horas o días hayan pasado y qué PC se usó antes. Las estaciones no registradas (p. ej. una WS-06 nueva) no se tocan: el Monitor las registra al arrancar, como siempre, y desde ese momento también se pueden recuperar. Si `pc2 up --ws N` encuentra alguna estación registrada sin credencial vigente, ofrece recuperarla en ese momento.
 
-El despliegue es correcto solo si el resumen final termina con *"Todos los componentes están en marcha y conectados"*. Cada bloque del resumen se cuenta por separado:
+Si una estación está **en marcha en otro PC** (su Monitor está conectado a Central o tiene un token vigente emitido a otro equipo), se pide confirmar la **transferencia**. Al transferirla, Central cierra la sesión del Monitor antiguo y anula su clave simétrica. Ese Monitor recibe `TRANSFERRED`, deja de prestar servicio y **no reintenta** (no hay expulsiones mutuas). Sin terminal, la transferencia solo se hace con `--transferir`.
+
+El despliegue es correcto solo si el resumen final termina con *"Todos los componentes están en marcha y conectados"*. Cada bloque se cuenta por separado; un contenedor `Up` no basta:
 ```
-  Contenedores en marcha:            10/10
-  Monitors autenticados en Central:  5/5        (PC 2)
-  Engines enlazados con su Monitor:  5/5        (PC 2)
-  Notificaciones de WM_W aceptadas:  5/5 WS     (PC 1)
+  Contenedores en marcha:                10/10
+  Monitors autenticados en Central:      5/5        (PC 2)
+  Engines enlazados con su Monitor:      5/5        (PC 2)
+  Estaciones operativas según Central:   5/5 (Monitor conectado y Engine OK)   (PC 2, vía API_Central)
+  Notificaciones de WM_W aceptadas:      5/5 WS     (PC 1)
+  Consultas de WM_W a OpenWeather:       correctas  (PC 1)
 ```
 Si algún bloque no está completo, el script termina con código distinto de 0 y muestra el motivo. El estado se calcula con el **último** mensaje de cada componente: un aviso antiguo ya superado no cuenta, y un "autenticado" antiguo no oculta una desconexión posterior.
 
-**Cierre de sesión**
-```bash
-./deploy/lab.sh pc2 stop             # PC 2: detiene las estaciones y OFRECE la copia cifrada de las credenciales
-./deploy/lab.sh pc1 stop             # PC 1: detiene WM_W y los operarios
-```
-1. Acepte la copia que ofrece `pc2 stop`. Se pide la contraseña dos veces y se crea un fichero nuevo en `~/wm_credenciales/`; las copias anteriores nunca se sobrescriben.
-2. Súbalo a Google Drive y borre las copias anteriores.
+**Cierre de sesión**: no hay que guardar nada. `./deploy/lab.sh pc2 stop` y `./deploy/lab.sh pc1 stop` (o apagar directamente). Las credenciales se siguen renovando (tokens caducables) y al día siguiente se recuperan de nuevo con la frase.
 
-Es importante hacerlo al final de cada sesión: el Monitor **renueva su credencial** cada vez que se autentica con un token caducado (TTL de 1 h), y desde ese momento las copias anteriores ya no sirven para esa estación. El resumen de `pc2 up` avisa de qué estaciones se han renovado. Sin terminal, `pc2 stop` solo recuerda ejecutar `./deploy/lab.sh creds backup`.
+**Cambio de PC a mitad de sesión (otro PC conserva aún una sesión activa)**:
+1. En el PC nuevo: `git clone ...`, `cd Practica-1-SD` y `./deploy/lab.sh setup pc2` (frase del equipo).
+2. El script indica `ATENCIÓN: identidad posiblemente ACTIVA en otro equipo: WS-01 ...`; conteste `s` (o use `./deploy/lab.sh recover WS-01 --transferir`).
+3. Una estación **con un riego en curso no se transfiere** (ni con `--transferir`): aparece como `REGANDO` y se repite `./deploy/lab.sh recover` cuando termine el riego. Así no se interrumpe ningún riego.
+4. `./deploy/lab.sh pc2 up --ws N`: el resumen debe mostrar `Estaciones operativas según Central: N/N`.
+5. En el PC anterior, `./deploy/lab.sh pc2 status` muestra esas estaciones con `rechazo definitivo (... TRANSFERIDO a otro equipo)`; no reintentan ni interfieren. Puede detenerlo con `./deploy/lab.sh pc2 down`.
 
 **Problemas frecuentes**
 
 | Síntoma | Causa | Qué hacer |
 |---|---|---|
-| `check`/`up` muestran `FALLO [TIMEOUT]` en Kafka, Central o Registry | La **red de este PC bloquea el puerto** de salida (pasó con eduroam con 9092, 5000 y 5500). AWS no tiene la culpa | Compruébelo con `nc -vz -w 5 portquiz.net 9092`. Si también falla, use otra red: punto de acceso del móvil o red cableada del laboratorio |
+| `check`/`up` muestran `FALLO [TIMEOUT]` en Kafka, Central o Registry (y *"Salida a Internet por el puerto estándar 443: correcta"*) | La **red de este PC bloquea el puerto** de salida (pasó con eduroam con 9092, 5000 y 5500). AWS no tiene la culpa | Use otra red: punto de acceso del móvil o red cableada del laboratorio. `nc -vz -w 5 portquiz.net 9092` lo confirma |
+| `Salida a Internet por el puerto 443: FALLO` | Este PC no tiene salida a Internet | Revise la conexión de red del PC |
 | `FALLO [RECHAZADA]` | El servicio no está escuchando (contenedor detenido en AWS) | Avise a quien gestiona AWS |
 | `FALLO [CERTIFICADO]` | El certificado no es el autorizado en `deploy/lab.conf` | No se continúa nunca. Si AWS cambió el certificado: nueva huella en `lab.conf` y `setup pc2 --replace-certs` |
-| `Notificaciones de WM_W aceptadas: 0/5 WS (Central RECHAZA el token ...)` | `WM_WEATHER_TOKEN` del `.env` de este PC distinto del de Central | `./deploy/lab.sh setup pc1 --token` (lo pide dos veces sin mostrarlo y guarda una copia del `.env` en `~/.wm_env_backups/`) y después `./deploy/lab.sh pc1 restart wm-w` (recrea solo WM_W) |
-| `WS-0N: NO se arranca ... credencial NO es la vigente` | La credencial se renovó en otro PC después de la copia que tiene este | Restaure la `.wmcred` más reciente (`creds restore FICHERO`). Si nadie la tiene, solo queda la baja administrativa manual en WM_Registry |
-| `registrada en WM_Registry y sin credencial en este PC` | PC nuevo sin restaurar la copia | Restaure la `.wmcred` (se ofrece sola en `setup pc2` y `pc2 up`) |
+| `Token de WM_W (WM_WEATHER_TOKEN) en Central: RECHAZADO (HTTP 401)` | `WM_WEATHER_TOKEN` del `.env` de este PC distinto del de Central | `./deploy/lab.sh setup pc1 --token` (lo pide dos veces sin mostrarlo) y `./deploy/lab.sh pc1 up`. WM_W no se arranca con un token rechazado |
+| `Notificaciones de WM_W aceptadas: 0/5 WS (Central RECHAZA el token ...)` | Lo mismo, con una Central sin `/api/weather/auth` (versión anterior) | Igual que la fila anterior y después `./deploy/lab.sh pc1 restart wm-w` (recrea solo WM_W) |
+| `Frase de recuperación incorrecta` | Frase mal escrita | Repita `./deploy/lab.sh recover`. Tras 5 fallos desde la misma IP en 15 min se bloquea temporalmente (`Demasiados intentos`) |
+| `La recuperación por frase no está configurada en WM_Registry` | Falta el paso único de administración en AWS (o se deshabilitó) | Ver *Frase de recuperación* |
+| `WS-0N: EN USO en otro equipo: no se ha transferido` | La estación está en marcha en otro PC | Si es intencionado, `./deploy/lab.sh recover WS-0N --transferir` (o conteste `s`) |
+| `WS-0N: REGANDO en otro equipo: no se transfiere hasta que termine el riego` | La estación está regando en el otro PC | Espere a que termine el riego y repita `./deploy/lab.sh recover WS-0N --transferir` |
+| `Consultas de WM_W a OpenWeather: clave de OpenWeather INCORRECTA (HTTP 401)` | API key de OpenWeather mal copiada o aún no activada (tarda unos minutos tras crearla) | Borre `WM_W/api_key.txt`, `./deploy/lab.sh setup pc1` y `./deploy/lab.sh pc1 restart wm-w` |
+| `Consultas de WM_W a OpenWeather: sin acceso a OpenWeather (red ... bloqueada o servicio caído)` | Este PC no llega a `api.openweathermap.org` (red) u OpenWeather no responde | `./deploy/lab.sh check pc1`; si el 443 sale, es una caída de OpenWeather: Central conserva el último estado y muestra el aviso |
+| `wsNN-m: rechazo definitivo (... TRANSFERIDO a otro equipo)` | Su identidad se transfirió a otro PC | Es lo esperado en el PC antiguo. Para traerla de vuelta: `./deploy/lab.sh recover WS-NN` en este PC (el Monitor la adopta sin reiniciarse) |
 | `wsNN-m: rechazo definitivo (... claves revocadas)` | Central revocó las claves de la estación | Opción `k` del menú del Monitor (`./deploy/lab.sh attach wsNN-m`) |
+| `Estaciones operativas según Central: 4/5` | Central no ve el Monitor o el Engine de esa WS | El detalle indica `SIN_MONITOR` o `SIN_ENGINE` y su motivo; `./deploy/lab.sh logs wsNN-m` |
 | `AVISO: no se pudo guardar el número de instancias` | Versión antigua del script (lo guardaba en `data/`, propiedad de root) | Ya no ocurre: se guarda en `deploy/lab_state.local/`, sin sudo |
+
+### Frase de recuperación del equipo
+
+Cada estación conserva su **identidad estable** (WS-01, su fila en WM_Registry, su historial y su auditoría en Central) aunque cambie de PC. Para recuperar su credencial en un PC nuevo, sin la credencial anterior, se usa una única frase del equipo:
+
+- **Registry solo guarda un verificador**: `scrypt(frase, sal aleatoria de 16 bytes, N=2^14, r=8, p=1)`. La frase no se guarda en GitHub, ni en ficheros del laboratorio, ni en `.env`, ni en logs.
+- La frase se escribe sin eco en `setup pc2` / `recover`. Viaja solo a WM_Registry, por HTTPS con el certificado fijado, y no aparece en argumentos ni en el historial de la terminal. Para automatizar sin terminal existe `WM_RECOVERY_PASSPHRASE`, que se entrega al ayudante por la entrada estándar; no la use en el día a día.
+- `POST /api/recover` **no crea estaciones** ni reactiva bajas: solo las ya registradas. Emite una credencial nueva, que sigue siendo un token caducable (TTL de 1 h, renovación normal del Monitor). La anterior deja de valer al instante, así que nadie puede seguir usando una credencial vieja.
+- **Fuerza bruta**: 5 fallos por IP o 20 en total en 15 minutos bloquean temporalmente la recuperación (HTTP 429). El alta, la renovación y la autenticación no se ven afectadas.
+- **Auditoría**: Registry guarda `IDENTITY_RECOVERED`, `IDENTITY_TRANSFERRED`, `RECOVERY_FAILED`, `RECOVERY_THROTTLED`, `RECOVERY_IN_USE`, `REGISTERED`, `RENEWED`... con IP y equipo, sin secretos. Central audita `IDENTITY_TRANSFERRED` y `SESSION_TRANSFERRED`.
+- La autenticación ante Central, la clave simétrica única por WS, el cifrado y la revocación (`restaurar claves` + opción `k` del Monitor) **no cambian**. La frase no sirve para autenticarse ante Central: solo para obtener del Registry una credencial nueva.
+
+**Administración (una sola vez, en AWS; o si la frase se compromete).** Elija una frase de al menos 16 caracteres (mejor 5-6 palabras al azar) y guárdela en el gestor de contraseñas del equipo:
+```bash
+sudo docker exec -it wm_registry python WM_Registry/WM_Registry.py --db /data/registry.db --set-recovery-passphrase
+#   (la pide dos veces sin eco; si ya había una, la anterior deja de valer al instante)
+sudo docker exec -it wm_registry python WM_Registry/WM_Registry.py --db /data/registry.db --recovery-status
+sudo docker exec -it wm_registry python WM_Registry/WM_Registry.py --db /data/registry.db --disable-recovery   # si se compromete
+sudo docker exec -it wm_registry python WM_Registry/WM_Registry.py --db /data/registry.db --audit 30            # últimos eventos
+```
+Estas órdenes solo actúan sobre la base de datos y terminan: no abren ninguna vía de recuperación permanente ni muestran credenciales. Si se pierde la frase, el administrador establece otra con la misma orden y las estaciones siguen funcionando.
 
 **Preparación (una vez por PC):**
 ```bash
 git clone https://github.com/shh14-ua/Practica-1-SD.git && cd Practica-1-SD    # o, si ya existe: git pull
 
 ./deploy/lab.sh setup pc1      # PC 1: construye wm_app y pide (sin mostrarlos) WM_WEATHER_TOKEN y la API key de OpenWeather
-./deploy/lab.sh setup pc2      # PC 2: construye wm_app y descarga y verifica los certificados públicos de AWS
+./deploy/lab.sh setup pc2      # PC 2: construye wm_app, verifica los certificados de AWS y recupera las estaciones
 ./deploy/lab.sh check pc1      # (o pc2) comprobación previa: certificados, Central TLS, Registry HTTPS, API_Central y Kafka
 ```
 
@@ -309,13 +343,35 @@ Componentes: PC 1 → `wm-w`, `fo01`..`fo20`; PC 2 → `ws01-m`, `ws01-e` .. `ws
 - **Límite de OpenWeather**: el plan gratuito admite 60 consultas/min y WM_W hace una consulta por ciudad **distinta** cada 4 s (15/min por ciudad, compartida por todas las estaciones de esa ciudad). Por eso las 20 estaciones se reparten entre 3 ciudades (Madrid, Sevilla y Valencia): como máximo 45 consultas/min, con margen. 4 ciudades distintas quedarían justo en el límite (60/min, sin margen) y más de 4 lo superan; el script y WM_W lo avisan.
 - **Configuración** (`deploy/lab.conf`, sin secretos): IPs y puertos de AWS, huellas SHA-256 autorizadas de los certificados, cantidades por defecto y máximas, `WS_PORT_BASE` y fichero de estaciones. Para cambios locales cree `deploy/lab.local.conf` (no versionado) con solo las variables a sustituir; así un `git pull` nunca pisa la configuración local (el script avisa si `lab.conf` o `estaciones.conf` tienen cambios sin versionar). Un `lab.local.conf` antiguo con listas fijas (`FO_IDS`, `WS_IDS`, `WS_PORTS`, `WS_LOCS`) se sigue respetando; en ese caso no se usan `--fo`/`--ws`.
 - **Certificados**: `setup pc2` obtiene `central_cert.pem` y `registry_cert.pem` del propio servicio TLS (Central :5000, Registry :5500) y **solo los guarda si su huella SHA-256 coincide con la autorizada** en `lab.conf` y su SAN incluye la IP de AWS (fijación de certificado). No se desactiva ninguna validación TLS. Si ya existe un certificado distinto no se sustituye sin `--replace-certs`.
-- **Secretos** (solo PC 1): se piden sin mostrarlos (`read -s`) y se guardan en `.env` y `WM_W/api_key.txt` con permisos 600 (no versionados). Si ya existen no se vuelven a pedir; un `.env` existente sin el token no se modifica sin confirmación. También se pueden pasar por entorno (`WM_WEATHER_TOKEN`, `OPENWEATHER_API_KEY`). `WM_WEATHER_TOKEN` debe ser el mismo que el `.env` de AWS. Central no ofrece una forma de validarlo sin enviar datos, así que se comprueba al arrancar WM_W: el resumen muestra cuántas notificaciones acepta Central. Para corregirlo: `setup pc1 --token`, que muestra solo la huella SHA-256 abreviada del token nuevo para compararla con la de AWS.
-- **Comprobación previa** (`check`, automática en `up`, `start` y `restart`): certificados autorizados, TLS de Central validado, Registry por HTTPS validado, `GET /api/status` de API_Central y metadatos reales de Kafka (el broker debe anunciar `KAFKA_BOOTSTRAP`). Si algo falla no se arranca nada, y en `restart` tampoco se detiene nada. Cada fallo se clasifica: `[TIMEOUT]` (la red bloquea el puerto), `[RECHAZADA]` (servicio detenido), `[DNS]`, `[RED]`, `[TLS]`, `[CERTIFICADO]` (nunca se ignora) o `[HTTP]`.
+- **Secretos** (solo PC 1): se piden sin mostrarlos (`read -s`) y se guardan en `.env` y `WM_W/api_key.txt` con permisos 600 (no versionados). Si ya existen no se vuelven a pedir; un `.env` existente sin el token no se modifica sin confirmación. También se pueden pasar por entorno (`WM_WEATHER_TOKEN`, `OPENWEATHER_API_KEY`). `WM_WEATHER_TOKEN` debe ser el mismo que el `.env` de AWS. `setup pc1` y las comprobaciones de `pc1 up/start/restart` lo validan con `GET /api/weather/auth` de API_Central: es de solo lectura, no cuenta como información meteorológica, no cambia alertas ni estados, tiene límite de intentos y audita los fallos. El token viaja en la cabecera `X-Weather-Token`, se entrega al ayudante por la entrada estándar y no aparece en argumentos. Si Central lo rechaza, WM_W no se arranca. Con una Central anterior sin ese endpoint, se sigue comprobando con las notificaciones reales (resumen: *notificaciones aceptadas*). Para corregirlo: `setup pc1 --token`, que muestra solo la huella SHA-256 abreviada del token nuevo.
+- **Comprobación previa** (`check`, automática en `up`, `start` y `restart`): certificados autorizados, TLS de Central validado, Registry por HTTPS validado, `GET /api/status` de API_Central, token de WM_W (PC 1) y metadatos reales de Kafka (el broker debe anunciar `KAFKA_BOOTSTRAP`). Si algo falla no se arranca nada, y en `restart` tampoco se detiene nada. Cada fallo se clasifica: `[TIMEOUT]` (la red bloquea el puerto), `[RECHAZADA]` (servicio detenido), `[DNS]`, `[RED]`, `[TLS]`, `[CERTIFICADO]` (nunca se ignora) o `[HTTP]`.
 - **Sin duplicados**: cada componente tiene un contenedor con nombre fijo (`wm_wm_w`, `wm_fo01`, `wm_ws01_m`, `wm_ws01_e`...). `up`/`start` no hace nada si ya está en marcha, lo reanuda (`docker start`) si está detenido y solo lo crea si no existe. La cantidad usada en cada PC se guarda en `deploy/lab_state.local/` (del usuario y no versionado; no hace falta sudo). Si existe la ubicación antigua `data/lab_state/`, se sigue leyendo.
 - **Persistencia**: `data/certs`, `data/credentials` (credenciales de las WS) y `data/engine_state` sobreviven a `stop`, `down` y reinicios; `down` elimina los contenedores pero nunca `data/`. Los contenedores del laboratorio no se relanzan solos tras reiniciar el PC: ejecute `./deploy/lab.sh pc1|pc2 up`.
 - `docker attach` no repite la salida anterior, así que `lab.sh attach` envía al componente la señal `SIGWINCH` tras conectarse y este vuelve a mostrar su menú (y su prompt); si usa `docker attach` directamente, puede pulsar Intro o ejecutar `docker kill --signal=WINCH <contenedor>` para verlo.
 
-### Cambiar de PC sin perder las credenciales de las WS (`lab.sh creds`)
+### Comprobaciones para la corrección (demostración ante el profesor)
+
+Con la parte Cloud en AWS y los dos PCs arrancados como se indica arriba:
+
+| Requisito (guía de corrección) | Cómo se demuestra |
+|---|---|
+| Despliegue Cloud + PC 1 + PC 2 con Docker | `./deploy/lab.sh pc1 status` y `./deploy/lab.sh pc2 status`; Front en `http://<IP_AWS>:3000` |
+| Instancias a petición / caída de un módulo | `./deploy/lab.sh pc2 up --ws 8` (añade WS-06..WS-08); `./deploy/lab.sh pc2 stop ws03-e` y `start ws03-e` |
+| Alta / baja / autenticación en WM_Registry (API REST por HTTPS) | Menú del Monitor (`./deploy/lab.sh attach ws05-m`): `r` alta segura, `b` baja, `s` estado (credencial enmascarada). También Postman/`curl` contra `https://<IP_AWS>:5500/api/...` |
+| WS no registrada → denegación de Central | `b` en el menú del Monitor: baja en WM_Registry, sesión con Central cerrada y Engine sin clave (el Front la muestra no registrada). Cualquier autenticación con una credencial no registrada (p. ej. la anterior a la baja) recibe `STATUS#KO#INVALID_CREDENTIAL` y se audita `AUTH_FAILED` (lo comprueba `test_release2.py`, TEST 3). `r` la vuelve a dar de alta |
+| Tokens caducables y renovación | Front (columna token) y `s` del Monitor; el Monitor renueva solo al caducar (`RENEWED` en la auditoría del Registry) |
+| Clave simétrica única por WS, cifrado y error con clave distinta | Opción `x` del Monitor (clave errónea en un extremo): error en Engine, Front y Central; `x` otra vez y se recupera |
+| Revocar (restaurar) claves y re-autenticación | Central `k WS-01` (o botón "Restaurar Claves" del Front) → FUERA DE SERVICIO; en el Monitor, opción `k` → nuevas claves y DISPONIBLE |
+| WM_W: lluvia/helada, riego que termina con normalidad, restauración | Menú de WM_W (`./deploy/lab.sh attach wm-w`): `c WS-01 <ciudad con lluvia o bajo 0 ºC>` durante un riego; al volver a una ciudad favorable, la WS se restaura |
+| Auditoría estructurada | Front (eventos) y `GET /api/audit` de API_Central (fecha, IP, acción, descripción); Registry: `--audit 30` |
+| Resiliencia | Detener Front, API_Central, WM_W o WM_Registry: los riegos siguen; al restituirlos se muestran los mensajes de restauración |
+| PC limpio sin copias (identidad estable) | En otro PC: `git clone`, `setup pc2` (frase), `pc2 up --ws N`: mismas WS, mismo historial |
+
+La consola de WM_Registry (`docker attach wm_registry`) lista las estaciones con la credencial **enmascarada** (`l`), porque su salida queda en `docker logs`. La credencial completa de una estación solo se muestra con `c <ID>`, que es una consulta explícita de administración.
+
+### Mecanismo anterior (opcional): copia cifrada de credenciales (`lab.sh creds`)
+
+> Con la *frase de recuperación* configurada **no hace falta**: `pc2 stop` ya no ofrece la copia. Se conserva para entornos sin esa configuración (Registry de una versión anterior) y como alternativa manual.
 
 Cada estación tiene una credencial emitida por WM_Registry, guardada solo en el PC que ejecuta su Monitor (`data/credentials/`). Registry exige esa credencial para renovarla o volver a registrar la estación, así que en un PC nuevo sin ella el Monitor no puede autenticarse. La solución es llevar una **copia cifrada** de un PC a otro (por ejemplo, por Google Drive), sin cambiar la autenticación de Registry y sin bajas administrativas.
 
@@ -394,7 +450,7 @@ Comandos útiles:
 - Haga siempre la copia **al final** de cada clase, con los Monitores detenidos.
 - No ejecute la misma estación en dos PCs a la vez.
 - Use siempre la última copia de Drive.
-- Si se pierde la credencial vigente de una estación (sin copia válida), la única solución es la baja administrativa en WM_Registry, que siempre es manual.
+- Si se pierde la credencial vigente de una estación (sin copia válida), se recupera con la frase del equipo: `./deploy/lab.sh recover WS-NN`.
 - La copia incluye también `data/engine_state/` (último número de secuencia de órdenes de cada Engine). No es imprescindible: está ligado a la clave de sesión, que cambia en cada autenticación.
 
 ---
@@ -473,6 +529,7 @@ python WM_Central/WM_Central.py 5000 localhost:9092 --web-port 8080 --san <HOST_
 | `PUT /api/weather/{ws}` | WM_W (`X-Weather-Token`) | Estado climático actual de una WS (activa o cancela la alerta) |
 | `DELETE /api/weather/{ws}/alert` | WM_W (`X-Weather-Token`) | Cancelación de la alerta climática |
 | `POST /api/weather/alert` | WM_W (`X-Weather-Token`) | Compatibilidad: igual que el PUT, con `ws_id` en el cuerpo |
+| `GET /api/weather/auth` | WM_W (`X-Weather-Token`) | Solo comprueba el token (200/401/503, 429 tras 10 fallos por minuto). Sin efectos: no cuenta como dato de WM_W ni cambia estados |
 | `POST /api/action` | Administración (`X-Admin-Token`) | `start`, `block`, `activate`, `revoke_keys`, `register` |
 
 Las respuestas son JSON con códigos coherentes: 400 (datos no válidos), 401/403 (sin autorización), 404 (recurso inexistente), 409 (acción no realizable en el estado actual) y 503 (notificaciones climáticas sin `WM_WEATHER_TOKEN` configurado).
@@ -593,7 +650,8 @@ python test_tls_central.py
 python test_tls_handshake_dos.py     # conexiones TCP que no completan TLS no bloquean Registry (5500) ni Central (5000)
 python test_lab_scaling.py           # despliegue de 1 a 20 FO/WS (plan, IDs, puertos, ciudades); con WM_LAB_DOCKER_TEST=1, 1->7->20 reales en Docker aislado
 python test_lab_creds.py             # copia cifrada de credenciales (lab.sh creds) con WM_Registry real: nº variable de WS, vigencia, reserva
-python test_lab_deploy.py            # despliegue robusto (lab.sh): red clasificada, token de WM_W, vigencia antes de arrancar, resumen
+python test_lab_deploy.py            # despliegue robusto (lab.sh): red clasificada, token de WM_W, fallos de OpenWeather, recuperación por frase, resumen
+python test_identity_recovery.py     # identidad estable: frase del equipo, PC limpio, límite de intentos, transferencia sin bucles, riego en curso
 python test_credential_recovery.py   # tokens caducados, REVOKED/INVALID/REGISTRY_UNAVAILABLE, reinicio del Monitor y BAD_KEY
 python test_phase3_fixes.py          # canal cifrado en fallo, auditoría limitada, consumo por tiempo real y API_Central independiente
 python test_weather_fixes.py         # ciudades retiradas, límite de consultas, caída de WM_W, mensajes y fallos intermitentes

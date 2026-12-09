@@ -26,6 +26,16 @@ Credenciales en este PC:
       FALTA_REGISTRADA, FALTA_LIBRE o FALTA_DESCONOCIDO). Con REGISTRY comprueba además la vigencia real de
       las credenciales presentes: OK, NO_VIGENTE, LIBRE, INACTIVA o SIN_COMPROBAR (Registry no accesible).
 
+  recover --data DIR --ws WS-01,.. --holder EQUIPO REGISTRY [--api URL_API_CENTRAL] [--transferir] [--todas]
+      Recupera desde ESTE equipo la identidad de estaciones YA registradas con la frase de recuperación del
+      equipo (PCs del laboratorio que se borran al apagarse): WM_Registry emite credenciales nuevas e
+      invalida las anteriores. No toca las que ya tienen aquí su credencial vigente ni las no registradas
+      (esas las registra el Monitor al arrancar). Si una identidad parece activa en otro equipo (Monitor
+      conectado según API_Central o token vigente emitido a otro equipo) pide confirmar la TRANSFERENCIA
+      (sin terminal, solo con --transferir); al transferir, el Monitor antiguo queda sin servicio.
+      Con --todas recupera las registradas de la lista aunque tengan aquí credencial vigente (no recomendado).
+  recovery-status REGISTRY            ENABLED / DISABLED (recuperación por frase configurada en WM_Registry)
+
   REGISTRY = --registry https://HOST:PUERTO --ca CERT.pem   (consultas de solo lectura: GET /api/stations y
              POST /api/verify, por HTTPS con el certificado fijado; no modifican nada en Registry)
 
@@ -33,9 +43,13 @@ Contraseña: se pide por el terminal (sin eco) o, sin terminal, se lee de la pri
 estándar. Nunca se acepta como argumento ni se escribe en pantalla o en logs.
 Cifrado autenticado: clave derivada con scrypt (sal aleatoria) y Fernet (AES-128-CBC + HMAC-SHA256).
 
-Códigos de salida: 0 correcto, 1 error, 2 contraseña incorrecta o copia dañada, 3 conflicto (no se ha
-podido determinar la credencial vigente; no se ha modificado nada), 4 Registry no accesible,
-5 cancelado por el usuario (Ctrl-C).
+Frase de recuperación (recover): igual que la contraseña, por el terminal sin eco o primera línea de la entrada
+estándar; se envía solo a WM_Registry por HTTPS con el certificado fijado y nunca se guarda.
+
+Códigos de salida: 0 correcto, 1 error, 2 contraseña/frase incorrecta o copia dañada, 3 conflicto (no se ha
+podido determinar la credencial vigente, o identidades en uso cuya transferencia no se ha confirmado),
+4 Registry no accesible, 5 cancelado por el usuario (Ctrl-C), 6 recuperación por frase no configurada en
+WM_Registry, 7 demasiados intentos fallidos (espere y repita).
 """
 import argparse
 import base64
@@ -89,6 +103,14 @@ class RegistryUnavailable(CredsError):
 
 class Cancelled(CredsError):
     code = 5
+
+
+class RecoveryDisabled(CredsError):
+    code = 6
+
+
+class Throttled(CredsError):
+    code = 7
 
 
 def say(msg: str = ""):
@@ -191,6 +213,24 @@ class Registry:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             raise RegistryUnavailable(f"WM_Registry respondió HTTP {exc.code} en {path}")
+        except (urllib.error.URLError, OSError, ValueError, ssl.SSLError) as exc:
+            reason = getattr(exc, "reason", exc)
+            detail = reason if isinstance(reason, str) else type(reason).__name__
+            raise RegistryUnavailable(f"WM_Registry no accesible en {self.url} ({detail})")
+
+    def call_raw(self, method: str, path: str, body=None) -> tuple:
+        """(código HTTP, JSON) sin convertir los errores HTTP en excepción (sí los de red)."""
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, context=self.ctx, timeout=self.timeout) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            try:
+                return exc.code, json.loads(exc.read().decode("utf-8") or "{}")
+            except ValueError:
+                return exc.code, {}
         except (urllib.error.URLError, OSError, ValueError, ssl.SSLError) as exc:
             reason = getattr(exc, "reason", exc)
             detail = reason if isinstance(reason, str) else type(reason).__name__
@@ -545,6 +585,183 @@ def cmd_status(args):
     return 0
 
 
+# ------------------------------------------------------------------------------------------------
+# recover (frase de recuperación del equipo)
+# ------------------------------------------------------------------------------------------------
+def read_passphrase() -> str:
+    if sys.stdin.isatty():
+        phrase = getpass.getpass("Frase de recuperación del equipo (no se mostrará): ")
+    else:
+        line = sys.stdin.readline()
+        if not line:
+            raise CredsError("no se recibió la frase de recuperación")
+        phrase = line.rstrip("\r\n")
+    if not phrase:
+        raise CredsError("frase vacía")
+    return phrase
+
+
+def ask_yes(question: str) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    return input(question).strip().lower() in ("s", "si", "sí", "y", "yes")
+
+
+def central_stations(api_url: str) -> dict:
+    """{WS: vista de API_Central} (solo lectura); {} si no se puede saber."""
+    if not api_url:
+        return {}
+    try:
+        with urllib.request.urlopen(api_url.rstrip("/") + "/api/stations", timeout=6) as r:
+            return {str(s.get("id", "")).upper(): s
+                    for s in json.loads(r.read().decode("utf-8")) if isinstance(s, dict)}
+    except Exception:
+        return {}
+
+
+def watering_now(view: dict) -> bool:
+    """La WS tiene un riego en curso o una orden de inicio pendiente según API_Central."""
+    return bool(view.get("transaction_id") or view.get("pending_start"))
+
+
+RECOVER_TEXT = {
+    "RECOVERED": "RECUPERADA (credencial nueva; la anterior queda invalidada)",
+    "TRANSFERRED": "TRANSFERIDA a este equipo (el Monitor del otro equipo queda sin servicio)",
+    "IN_USE": "EN USO en otro equipo: no se ha transferido",
+    "WATERING": "REGANDO en otro equipo: no se transfiere hasta que termine el riego (repita después)",
+    "NOT_REGISTERED": "no registrada (el Monitor la registrará al arrancar)",
+    "INACTIVE": "INACTIVA en WM_Registry",
+}
+
+
+def cmd_recovery_status(args):
+    reg = make_registry(args)
+    if reg is None:
+        raise CredsError("faltan --registry y --ca")
+    code, res = reg.call_raw("GET", "/api/recovery")
+    print("ENABLED" if code == 200 and res.get("enabled") else "DISABLED", flush=True)
+    return 0
+
+
+def cmd_recover(args):
+    reg = make_registry(args)
+    if reg is None:
+        raise CredsError("faltan --registry y --ca (certificado fijado de WM_Registry: ./deploy/lab.sh setup pc2)")
+    wanted = parse_ws_list(args.ws)
+    code, st = reg.call_raw("GET", "/api/recovery")
+    if code == 404:
+        raise RecoveryDisabled("WM_Registry no admite recuperación por frase (versión anterior en AWS)")
+    if not st.get("enabled"):
+        raise RecoveryDisabled("la recuperación por frase no está configurada en WM_Registry "
+                               "(el administrador la establece una vez: README, 'Frase de recuperación')")
+    registered = reg.registered()
+    local = local_creds(args.data)
+    todo, lines = [], {}
+    for ws in wanted:
+        if ws not in registered:
+            lines[ws] = "NO_REGISTRADA"
+            continue
+        cur = local.get(ws)
+        if cur and cur[1] == ACTIVE and not args.todas and reg.check(ws, cur[0]) in VIGENTE:
+            lines[ws] = "YA_VIGENTE"
+            continue
+        todo.append(ws)
+    if not todo:
+        _recover_summary(wanted, lines, args.machine)
+        say("No hay estaciones que recuperar.")
+        return 0
+
+    say(f"Estaciones a recuperar con la frase del equipo: {ws_summary(todo)}")
+    views = central_stations(args.api)
+    active_elsewhere = [ws for ws in todo if views.get(ws, {}).get("monitor_connected")]
+    state = {"phrase": None}
+
+    def attempt(ids, transfer_ids):
+        """Llama a /api/recover pidiendo la frase (hasta 3 intentos en un terminal)."""
+        for i in range(3):
+            if state["phrase"] is None:
+                state["phrase"] = read_passphrase()
+            res = _recover_call(reg, ids, state["phrase"], args.holder, transfer_ids)
+            if res is not None:
+                return res
+            state["phrase"] = None
+            if not sys.stdin.isatty() or i == 2:
+                raise BadPassword("frase de recuperación incorrecta")
+            say("Frase incorrecta. Inténtelo de nuevo.")
+        return []
+
+    results = attempt([ws for ws in todo if ws not in active_elsewhere], [])
+    in_use = active_elsewhere + [r["id"] for r in results if r["result"] == "IN_USE"]
+    done = {r["id"]: r for r in results if r["result"] != "IN_USE"}
+    if in_use:
+        in_use = sorted(set(in_use))
+        say(f"ATENCIÓN: identidad posiblemente ACTIVA en otro equipo: {', '.join(in_use)} (Monitor conectado a "
+            f"Central o token vigente emitido a otro equipo). Transferirla aquí desconecta ese Monitor, que "
+            f"dejará de prestar servicio.")
+        # Un riego en curso no se interrumpe: esas WS no se transfieren (ni con --transferir) hasta que termine
+        busy = [ws for ws in in_use if views.get(ws, {}).get("monitor_connected") and watering_now(views[ws])]
+        for ws in busy:
+            done[ws] = {"id": ws, "result": "WATERING"}
+        in_use = [ws for ws in in_use if ws not in busy]
+        if busy:
+            say(f"Con riego en curso (no se transfieren hasta que termine): {', '.join(busy)}")
+        if in_use and (args.transferir or ask_yes("[creds] ¿Transferir esas estaciones a ESTE equipo? [s/N] ")):
+            for r in attempt(in_use, in_use):
+                done[r["id"]] = r
+        else:
+            for ws in in_use:
+                done[ws] = {"id": ws, "result": "IN_USE"}
+    state["phrase"] = None
+    rc = 0
+    for ws in todo:
+        r = done.get(ws, {"result": "IN_USE"})
+        if r["result"] in ("RECOVERED", "TRANSFERRED") and r.get("credential"):
+            write_private(os.path.join(args.data, ACTIVE, f"{ws}.cred"), r["credential"].encode("utf-8"))
+            try:
+                os.remove(os.path.join(args.data, RESERVE, f"{ws}.cred"))
+            except OSError:
+                pass
+            lines[ws] = "RECUPERADA" if r["result"] == "RECOVERED" else "TRANSFERIDA"
+        else:
+            lines[ws] = {"IN_USE": "EN_USO", "WATERING": "REGANDO", "NOT_REGISTERED": "NO_REGISTRADA",
+                         "INACTIVE": "INACTIVA"}.get(r["result"], "ERROR")
+            if r["result"] in ("IN_USE", "WATERING"):
+                rc = Conflict.code
+        say(f"  {ws}: {RECOVER_TEXT.get(r['result'], r['result'])}")
+    _recover_summary(wanted, lines, args.machine)
+    return rc
+
+
+def _recover_summary(wanted, lines, machine: bool):
+    if machine:  # una línea "WS-NN ESTADO" por estación (pruebas / scripts)
+        for ws in wanted:
+            print(f"{ws} {lines[ws]}", flush=True)
+        return
+    vig = [ws for ws in wanted if lines[ws] == "YA_VIGENTE"]
+    if vig:
+        say(f"Ya tenían aquí su credencial vigente (no se tocan): {ws_summary(vig)}")
+    reg = [ws for ws in wanted if lines[ws] == "NO_REGISTRADA"]
+    if reg and len(reg) < len(wanted):
+        say(f"No registradas (el Monitor las registrará al arrancar): {len(reg)}")
+
+
+def _recover_call(reg, ids, phrase, holder, transfer_ids):
+    """Resultados por estación, o None si la frase es incorrecta. Lanza en los demás errores."""
+    if not ids:
+        return []
+    code, res = reg.call_raw("POST", "/api/recover", {"ids": ids, "passphrase": phrase, "holder": holder,
+                                                     "transfer_ids": transfer_ids})
+    if code == 200:
+        return res.get("results") or []
+    if code == 401:
+        return None
+    if code == 429:
+        raise Throttled(f"demasiados intentos fallidos: espere {res.get('retry_after', 900)} s y repita")
+    if code == 503:
+        raise RecoveryDisabled(res.get("message") or "recuperación por frase no configurada en WM_Registry")
+    raise CredsError(f"WM_Registry respondió HTTP {code} a la recuperación ({res.get('message', '')})")
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Copia cifrada de credenciales de las WS (deploy/lab.sh creds)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -576,10 +793,22 @@ def main(argv=None) -> int:
     s.add_argument("--ws", required=True)
     s.add_argument("--activar-reserva", action="store_true")
     registry_opts(s)
+    rc_ = sub.add_parser("recover")
+    rc_.add_argument("--data", required=True)
+    rc_.add_argument("--ws", required=True)
+    rc_.add_argument("--holder", required=True)
+    rc_.add_argument("--api", default="")
+    rc_.add_argument("--transferir", action="store_true")
+    rc_.add_argument("--todas", action="store_true")
+    rc_.add_argument("--machine", action="store_true")
+    registry_opts(rc_)
+    rs = sub.add_parser("recovery-status")
+    registry_opts(rs)
     args = p.parse_args(argv)
     try:
         return {"backup": cmd_backup, "verify": cmd_verify, "restore": cmd_restore,
-                "status": cmd_status}[args.cmd](args)
+                "status": cmd_status, "recover": cmd_recover,
+                "recovery-status": cmd_recovery_status}[args.cmd](args)
     except CredsError as exc:
         say(f"ERROR: {exc}")
         return exc.code

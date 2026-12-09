@@ -15,6 +15,10 @@ guarda contenedores, variables de entorno y logs; WM_Registry es real, por HTTPS
      tras arrancar impide arrancar su Engine; el resumen separa contenedores, Monitors y Engines.
   7. Red caída en 'restart': no se detiene nada.
   8. 'pc2 stop' ofrece la copia cifrada al final (sin terminal solo avisa; nunca sobrescribe).
+  9. Registry inaccesible: no se da ninguna credencial por vigente.
+ 10-15. PCs efímeros con la frase de recuperación del equipo: PC limpio -> setup recupera -> up operativo
+     según Central -> stop sin copia; frase incorrecta; transferencia solo confirmada; 'up' recupera lo que
+     falta; contenedores 'Up' no bastan; puertos bloqueados por la red.
 """
 import hashlib
 import json
@@ -147,6 +151,19 @@ if detached and name:
     s[name] = c; c["logs"] = behaviour(name, c); save(s); sys.exit(0)
 # ayudantes efímeros (--rm): comprobaciones de red simuladas (FAKE_NET) o ejecución real del script
 net = json.loads(os.environ.get("FAKE_NET", "{}"))
+if len(rest) >= 3 and rest[1].endswith("lab_check.py") and rest[2] == "check-weather-token":
+    # API_Central simulada: GET /api/weather/auth compara con FAKE_CENTRAL_TOKEN (404 = Central anterior)
+    token = sys.stdin.readline().strip()
+    if os.environ.get("FAKE_WEATHER_AUTH") == "404":
+        print("  Token de WM_W (WM_WEATHER_TOKEN) en Central: no verificable de antemano"); sys.exit(7)
+    if token and token == os.environ.get("FAKE_CENTRAL_TOKEN", ""):
+        print("  Token de WM_W (WM_WEATHER_TOKEN) en Central: ACEPTADO (HTTP 200)"); sys.exit(0)
+    print("  Token de WM_W (WM_WEATHER_TOKEN) en Central: RECHAZADO (HTTP 401)"); sys.exit(5)
+if len(rest) >= 4 and rest[1].endswith("lab_check.py") and rest[2] == "check-stations" and "check-stations" not in net:
+    over = json.loads(os.environ.get("FAKE_STATIONS", "{}"))
+    for ws in rest[4].split(","):
+        print(f"{ws} {over.get(ws, 'OPERATIVA DISPONIBLE')}")
+    sys.exit(0)
 if len(rest) >= 3 and rest[1].endswith("lab_check.py") and rest[2] in net:
     rc, text = net[rest[2]]
     if text: print(text)
@@ -165,6 +182,7 @@ NET_OK = {
     "check-kafka": [0, "  Kafka x:9092: correcto (el broker anuncia ['x:9092'])"],
     "check-tls": [0, "  Central TLS x: correcto (TLSv1.3, certificado validado)"],
     "busy-ports": [0, ""],
+    "check-egress": [0, "  Salida a Internet por el puerto estándar 443: correcta. Si los puertos de AWS dan [TIMEOUT], la RED de este PC los bloquea"],
 }
 
 
@@ -200,6 +218,7 @@ class LabEnv:
         os.makedirs(self.home)
         self.net = dict(NET_OK)
         self.behaviour = {}
+        self.stations = {}
 
     def write_env(self, token):
         p = os.path.join(self.root, ".env")
@@ -211,8 +230,10 @@ class LabEnv:
         e = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], HOME=self.home,
                  FAKE_STATE=self.state, FAKE_DOCKER_LOG=self.log, FAKE_ROOT=self.root,
                  FAKE_CENTRAL_TOKEN=TOKEN_OK, FAKE_NET=json.dumps(self.net),
-                 FAKE_BEHAVIOUR=json.dumps(self.behaviour), MONITOR_AUTH_WAIT="2", WM_W_WAIT="2")
-        for k in ("WM_WEATHER_TOKEN", "OPENWEATHER_API_KEY", "WM_CREDS_DIR", "WM_LAB_STATE_DIR"):
+                 FAKE_BEHAVIOUR=json.dumps(self.behaviour), FAKE_STATIONS=json.dumps(self.stations),
+                 MONITOR_AUTH_WAIT="2", WM_W_WAIT="2", OPERATIONAL_WAIT="1")
+        for k in ("WM_WEATHER_TOKEN", "OPENWEATHER_API_KEY", "WM_CREDS_DIR", "WM_LAB_STATE_DIR",
+                  "WM_RECOVERY_PASSPHRASE", "FAKE_WEATHER_AUTH"):
             e.pop(k, None)
         e.update(extra)
         return e
@@ -344,7 +365,15 @@ class Pc1DeployTests(unittest.TestCase):
     def test_04_wrong_token_then_setup_token_and_restart_recreates_only_wm_w(self):
         L = self.L
         L.write_env(TOKEN_BAD)
+        # Central actual: el token se comprueba ANTES de arrancar (GET /api/weather/auth, sin efectos)
         r = L.lab("pc1", "up", "--fo", "2", "--ws", "2")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Token de WM_W (WM_WEATHER_TOKEN) en Central: RECHAZADO", r.stdout)
+        self.assertIn("no se arranca nada", r.stdout)
+        self.assertEqual(L.containers(), {}, "con un token rechazado no se arranca nada")
+        self.assertNotIn(TOKEN_BAD, "\n".join(L.docker_calls()), "el token viaja por stdin, nunca como argumento")
+        # Central anterior (sin /api/weather/auth): se detecta por las notificaciones reales de WM_W
+        r = L.lab("pc1", "up", "--fo", "2", "--ws", "2", FAKE_WEATHER_AUTH="404")
         self.assertNotEqual(r.returncode, 0, "un WM_W rechazado no es un despliegue correcto")
         self.assertRegex(r.stdout, r"Notificaciones de WM_W aceptadas:\s+0/2 WS \(Central RECHAZA el token")
         self.assertIn("Despliegue INCOMPLETO", r.stdout)
@@ -372,6 +401,7 @@ class Pc1DeployTests(unittest.TestCase):
         self.assertEqual(mode(os.path.join(L.root, ".env")), 0o600)
         self.assertIn(hashlib.sha256(TOKEN_OK.encode()).hexdigest()[:12], r.stdout)
         self.assertIn("pc1 restart wm-w", r.stdout)
+        self.assertIn("en Central: ACEPTADO", r.stdout, "setup pc1 valida el token nuevo contra Central")
 
         # restart wm-w: se recrea con el token nuevo; los FO no se tocan
         L.clear_calls()
@@ -419,7 +449,29 @@ class Pc1DeployTests(unittest.TestCase):
         r = L.lab("pc1", "status")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("1 notificadas a Central | SIN entregar: WS-02", r.stdout)
-        print("  -> TEST 05 SUPERADO: el estado se calcula con el último mensaje (sin falsos positivos).")
+        # Fallos de OpenWeather clasificados: clave incorrecta, red bloqueada y recuperación
+        ok_logs = ("Comunicación con API_Central correcta para WS-01 (x).\n"
+                   "Comunicación con API_Central correcta para WS-02 (x).")
+        cases = [
+            ("Imposible acceder al clima de 'Madrid': sin dato válido de OpenWeather (clave de OpenWeather no "
+             "válida o ausente (OPENWEATHER_API_KEY), HTTP 401). Central conserva el último estado conocido.",
+             "clave de OpenWeather INCORRECTA (HTTP 401)"),
+            ("Imposible acceder al clima. Conexión con OpenWeather no disponible (sin dato válido para 'Madrid': "
+             "OpenWeather no accesible (sin red o servicio caído)). Central conserva el último estado conocido.",
+             "sin acceso a OpenWeather (red de este PC bloqueada"),
+        ]
+        for line, expected in cases:
+            st = L.containers(); st["wm_wm_w"]["logs"] = ok_logs + "\n" + line; L.save(st)
+            r = L.lab("pc1", "status")
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn("OpenWeather: " + expected, r.stdout)
+        st = L.containers(); st["wm_wm_w"]["logs"] = ok_logs + "\n" + cases[1][0] + "\nOpenWeather vuelve a responder para 'Madrid'."
+        L.save(st)
+        r = L.lab("pc1", "status")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("OpenWeather:", r.stdout)
+        print("  -> TEST 05 SUPERADO: el estado se calcula con el último mensaje (sin falsos positivos); fallos de "
+              "OpenWeather clasificados (clave / red) y recuperación.")
 
     def test_07_network_down_on_restart_stops_nothing(self):
         L = self.L
@@ -572,6 +624,148 @@ class Pc2DeployTests(tlc.RegistryTestBase):
         _, status = os.waitpid(pid, 0)
         os.close(fd)
         return os.waitstatus_to_exitcode(status), out.decode("utf-8", "replace")
+
+
+# ------------------------------------------------------------------------------------------------
+# 10-15. PCs efímeros: recuperación con la frase del equipo (WM_Registry real) y estado operativo
+# ------------------------------------------------------------------------------------------------
+PHRASE = "frase-equipo de prueba laboratorio 2026"
+
+
+class Pc2RecoveryTests(tlc.RegistryTestBase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.registry.db.set_recovery_passphrase(PHRASE)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wm_deploy3_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.registry.recovery_limiter.__init__()
+        self.L = LabEnv(self.tmp, cert=self.cert, registry_port=self.port)
+        # "Ayer, en otro PC": WS-01..WS-03 registradas y sus tokens ya caducados; este PC está limpio
+        self.yesterday = {}
+        for ws in ("WS-01", "WS-02", "WS-03"):
+            self.yesterday[ws] = self.register(ws)
+            with self.registry.db.lock, self.registry.db.conn:
+                self.registry.db.conn.execute(
+                    "UPDATE registry_stations SET expires_at='2026-01-01T00:00:00', holder='pc-ayer' WHERE id=?", (ws,))
+        for ws in ("WS-04", "WS-05", "WS-06"):
+            self.registry.db.unregister_station(ws, admin=True)
+        auth = "[10:00:00] [WM_WS_M] Autenticado en Central (canal TLS) con éxito. Clave simétrica única recibida"
+        eng = "[10:00:01] [WM_WS_E] ID asignado por el Monitor: {}"
+        for i in range(1, 7):
+            self.L.behaviour[f"wm_ws0{i}_m"] = auth
+            self.L.behaviour[f"wm_ws0{i}_e"] = eng.format(f"WS-0{i}")
+
+    def creds_dir(self):
+        return os.path.join(self.L.root, "data", "credentials")
+
+    def all_output_has_no_secrets(self, *outs):
+        text = "\n".join(outs) + "\n".join(self.L.docker_calls())
+        self.assertNotIn(PHRASE, text, "la frase nunca aparece en salidas ni en la línea de órdenes")
+        for ws in os.listdir(self.creds_dir()) if os.path.isdir(self.creds_dir()) else []:
+            with open(os.path.join(self.creds_dir(), ws)) as f:
+                self.assertNotIn(f.read().strip(), text)
+
+    def test_10_clean_pc_setup_recovers_then_up_is_operational_and_stop_needs_no_backup(self):
+        L = self.L
+        r = L.lab("setup", "pc2", WM_RECOVERY_PASSPHRASE=PHRASE)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        for ws in ("WS-01", "WS-02", "WS-03"):
+            self.assertIn(f"{ws}: RECUPERADA", out)
+            path = os.path.join(self.creds_dir(), f"{ws}.cred")
+            self.assertEqual(mode(path), 0o600)
+            with open(path) as f:
+                cur = f.read()
+            self.assertEqual(self.registry.db.check_credential(ws, cur), "VALID")
+            self.assertEqual(self.registry.db.check_credential(ws, self.yesterday[ws]), "INVALID")
+        self.assertFalse(os.path.exists(os.path.join(self.creds_dir(), "WS-04.cred")), "no crea estaciones")
+        with open(os.path.join(L.root, "deploy", "lab_state.local", "holder")) as f:
+            holder = f.read().strip()
+        self.assertEqual(self.registry.db.list_audit(500)[-1]["holder"], holder)
+        r2 = L.lab("pc2", "up", "--ws", "4")
+        out2 = r2.stdout + r2.stderr
+        self.assertEqual(r2.returncode, 0, out2)
+        self.assertRegex(out2, r"Estaciones operativas según Central:\s+4/4")
+        self.assertIn("se registrarán al arrancar, como estaciones nuevas): WS-04", out2)
+        self.assertIn("Todos los componentes están en marcha y conectados", out2)
+        r3 = L.lab("pc2", "stop")
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        self.assertIn("no hace falta copiar credenciales", r3.stdout)
+        self.assertFalse(os.path.exists(os.path.join(L.home, "wm_credenciales")))
+        # Segundo setup en el mismo PC: no rota nada (ya vigentes)
+        epochs = {ws: self.registry.db.get_epoch(ws) for ws in ("WS-01", "WS-02", "WS-03")}
+        r4 = L.lab("setup", "pc2", WM_RECOVERY_PASSPHRASE=PHRASE)
+        self.assertEqual(r4.returncode, 0, r4.stdout)
+        self.assertEqual({ws: self.registry.db.get_epoch(ws) for ws in epochs}, epochs)
+        self.all_output_has_no_secrets(out, out2, r3.stdout, r4.stdout)
+        print("  -> TEST 10 SUPERADO: PC limpio: setup recupera, up operativo según Central, stop sin copia.")
+
+    def test_11_wrong_phrase_writes_nothing_and_non_tty_needs_phrase(self):
+        L = self.L
+        r = L.lab("setup", "pc2", WM_RECOVERY_PASSPHRASE="esta no es la frase del equipo")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Frase de recuperación incorrecta", r.stdout + r.stderr)
+        self.assertFalse(os.path.isdir(self.creds_dir()) and os.listdir(self.creds_dir()))
+        r = L.lab("recover", "--ws", "3")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("hace falta un terminal", r.stdout + r.stderr)
+        print("  -> TEST 11 SUPERADO: frase incorrecta no escribe nada; sin terminal ni frase no se recupera.")
+
+    def test_12_station_in_use_elsewhere_requires_explicit_transfer(self):
+        L = self.L
+        live = self.register("WS-05")  # token VIGENTE emitido a otro equipo (Monitor en marcha allí)
+        r = L.lab("recover", "WS-05", WM_RECOVERY_PASSPHRASE=PHRASE)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("EN USO en otro equipo", r.stdout)
+        self.assertEqual(self.registry.db.check_credential("WS-05", live), "VALID", "sin confirmar no cambia nada")
+        r = L.lab("recover", "WS-05", "--transferir", WM_RECOVERY_PASSPHRASE=PHRASE)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("WS-05: TRANSFERIDA", r.stdout)
+        self.assertEqual(self.registry.db.check_credential("WS-05", live), "INVALID")
+        print("  -> TEST 12 SUPERADO: identidad en uso: solo se transfiere con confirmación explícita.")
+
+    def test_13_up_offers_recovery_for_registered_station_without_credential(self):
+        L = self.L
+        r = L.lab("pc2", "up", "--ws", "2", WM_RECOVERY_PASSPHRASE=PHRASE)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("Se recuperan con la frase de recuperación del equipo", out)
+        self.assertTrue({"wm_ws01_m", "wm_ws01_e", "wm_ws02_m", "wm_ws02_e"} <= set(L.containers()))
+        # Sin frase (sin terminal): esas estaciones no se arrancan y se indica cómo recuperarlas
+        r = L.lab("pc2", "up", "--ws", "3")
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("WS-03: NO se arranca", out)
+        self.assertIn("./deploy/lab.sh recover WS-03", out)
+        self.assertNotIn("wm_ws03_m", L.containers())
+        print("  -> TEST 13 SUPERADO: 'pc2 up' recupera lo que falta o explica cómo hacerlo.")
+
+    def test_14_containers_up_is_not_enough(self):
+        L = self.L
+        L.stations = {"WS-02": "SIN_ENGINE Engine no conectado al Monitor"}
+        r = L.lab("pc2", "up", "--ws", "2", WM_RECOVERY_PASSPHRASE=PHRASE)
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertRegex(out, r"Contenedores en marcha:\s+4/4")
+        self.assertRegex(out, r"Estaciones operativas según Central:\s+1/2")
+        self.assertIn("WS-02 SIN_ENGINE Engine no conectado", out)
+        self.assertIn("Despliegue INCOMPLETO", out)
+        L.net["check-stations"] = [1, "  API_Central http://x: FALLO [TIMEOUT] sin respuesta"]
+        r = L.lab("pc2", "status")
+        print("  -> TEST 14 SUPERADO: contenedores 'Up' sin Engine operativo según Central = INCOMPLETO.")
+
+    def test_15_blocked_ports_are_reported_as_network_problem(self):
+        L = self.L
+        L.net["check-tls"] = [1, "  Central TLS 127.0.0.1:5000: FALLO [TIMEOUT] sin respuesta: lo más probable es que la RED bloquee este puerto"]
+        r = L.lab("check", "pc2")
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("[TIMEOUT]", out)
+        self.assertIn("la RED de este PC los bloquea", out)
+        print("  -> TEST 15 SUPERADO: puertos bloqueados por la red identificados como tales.")
 
 
 if __name__ == "__main__":

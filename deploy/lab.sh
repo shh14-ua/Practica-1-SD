@@ -7,7 +7,12 @@
 # Uso:
 #   ./deploy/lab.sh setup pc1 [--token]               Imagen y secretos de WM_W (--token: sustituye WM_WEATHER_TOKEN
 #                                                     sin mostrarlo, con copia de seguridad del .env)
-#   ./deploy/lab.sh setup pc2 [--replace-certs]       Imagen, certificados fijados y credenciales (ofrece restaurar)
+#   ./deploy/lab.sh setup pc2 [--ws N] [--replace-certs] [--transferir]
+#        Imagen, certificados fijados y RECUPERACIÓN de las estaciones registradas con la frase de recuperación
+#        del equipo (se pide sin eco; nunca se guarda). Sin --ws: todas las registradas (WS-01..WS-20).
+#   ./deploy/lab.sh recover [--ws N | WS-01,WS-03] [--transferir]
+#        Recupera en ESTE PC la identidad de estaciones ya registradas (credencial nueva; la anterior deja de
+#        valer). Si una está activa en otro PC pide confirmar la TRANSFERENCIA (sin terminal: --transferir).
 #   ./deploy/lab.sh check pc1|pc2                     Comprueba Central, Registry, API_Central y Kafka (los fallos
 #        se clasifican: TIMEOUT = la red bloquea el puerto, RECHAZADA, DNS, TLS, CERTIFICADO...)
 #   ./deploy/lab.sh pc1 up [--fo N] [--ws N]          WM_W + FO-01..FO-N; WM_W atiende WS-01..WS-N
@@ -17,15 +22,15 @@
 #        --dry-run: muestra el plan (IDs, contenedores, puertos, ubicaciones y ciudades) sin ejecutar nada.
 #   ./deploy/lab.sh pc1|pc2 start|stop|restart [c..]  Uno o varios componentes (sin nombre: todos). start/restart
 #        comprueban antes la red; restart wm-w recrea WM_W si su token no coincide con el de .env.
-#        'pc2 stop' ofrece al final la copia cifrada de las credenciales (fin de sesión).
+#        Con la recuperación por frase no hace falta ninguna copia al terminar: se apaga el PC y listo.
 #   ./deploy/lab.sh pc1|pc2 status [c..]              Estado, autenticación/enlace y último error
 #   ./deploy/lab.sh pc1|pc2 down [c..]                Elimina contenedores (NO borra data/: credenciales y estado)
 #   ./deploy/lab.sh pc1|pc2 terminals [c..]           Pestañas con el menú de los componentes indicados
 #   ./deploy/lab.sh pc1 cities [--reset]              Regenera las ciudades de WM_W (en caliente, sin reiniciar)
 #   ./deploy/lab.sh logs <componente> [-n N] [-f]     Log de un componente
 #   ./deploy/lab.sh attach <componente>               Menú del componente (salir sin pararlo: Ctrl-P Ctrl-Q)
-#   ./deploy/lab.sh creds backup [DIR]               Copia CIFRADA de TODAS las credenciales de las WS para
-#        llevarla a otro PC (p. ej. por Google Drive). Exige los Monitores detenidos; pide una contraseña.
+#   ./deploy/lab.sh creds backup [DIR]               (Opcional, mecanismo anterior) Copia CIFRADA de las credenciales
+#        de las WS para llevarla a otro PC. Exige los Monitores detenidos; pide una contraseña.
 #   ./deploy/lab.sh creds restore FICHERO [--solo WS-01,WS-07]   Restaura la copia (nunca sustituye una
 #        credencial vigente por una anterior). 'setup pc2' y 'pc2 up' la ofrecen solos si faltan credenciales.
 #   ./deploy/lab.sh creds verify FICHERO              Comprueba la copia sin mostrar su contenido
@@ -374,15 +379,20 @@ ensure_openweather_key() {
 # setup / check
 # ------------------------------------------------------------------------------
 cmd_setup() {
-  local pc="${1:-}" replace="" new_token=0 a
-  [[ "$pc" =~ ^pc[12]$ ]] || die "uso: ./deploy/lab.sh setup pc1 [--token] | setup pc2 [--replace-certs]"
+  local pc="${1:-}" replace="" new_token=0 a ws_n="" transfer=()
+  [[ "$pc" =~ ^pc[12]$ ]] || die "uso: ./deploy/lab.sh setup pc1 [--token] | setup pc2 [--ws N] [--replace-certs] [--transferir]"
   shift
-  for a in "$@"; do
+  while [ $# -gt 0 ]; do
+    a="$1"
     case "$a" in
       --replace-certs) [ "$pc" = pc2 ] || die "--replace-certs solo se usa en pc2"; replace="--replace" ;;
       --token) [ "$pc" = pc1 ] || die "--token solo se usa en pc1 (WM_W)"; new_token=1 ;;
+      --ws) [ "$pc" = pc2 ] || die "--ws en setup solo se usa en pc2"; [ $# -ge 2 ] || die "falta el número tras --ws"
+            check_count "$2" "$MAX_WS" --ws; ws_n=$((10#$2)); shift ;;
+      --transferir) [ "$pc" = pc2 ] || die "--transferir solo se usa en pc2"; transfer=(--transferir) ;;
       *) die "opción desconocida para 'setup $pc': $a" ;;
     esac
+    shift
   done
   need_docker setup "$pc"
   warn_local_changes
@@ -392,20 +402,30 @@ cmd_setup() {
     ensure_openweather_key
     [ -f "$STATIONS_FILE" ] || die "no existe $STATIONS_FILE"
     say "Ciudades de WM_W: se generan en WM_W/$WM_W_CITIES_FILE a partir de $STATIONS_FILE al arrancar."
-    say "El token no se puede validar contra Central sin enviar datos: se comprueba al arrancar WM_W (resumen:"
-    say "'notificaciones aceptadas'). Si Central lo rechaza: ./deploy/lab.sh setup pc1 --token"
+    check_weather_token || say "Corrija el token con: ./deploy/lab.sh setup pc1 --token (no se arrancará WM_W con un token rechazado)."
   else
     say "Certificados públicos de AWS (descarga del propio servicio y verificación de la huella SHA-256):"
     local rc=0
     helper fetch-cert central_cert.pem "$CENTRAL_HOST" "$CENTRAL_TLS_PORT" "$CENTRAL_CERT_SHA256" /certs $replace || rc=$?
     helper fetch-cert registry_cert.pem "$CENTRAL_HOST" "$REGISTRY_PORT" "$REGISTRY_CERT_SHA256" /certs $replace || rc=$?
     [ "$rc" -eq 0 ] || die "certificados no preparados (ver mensajes anteriores)."
-    local have
-    have="$(creds_run ro "" status --data /data --ws "$(seq -f 'WS-%02g' -s, 1 "$MAX_WS")" 2>/dev/null | grep -cE ' (OK|RESERVA)$' || true)"
-    if [ "${have:-0}" -eq 0 ]; then
-      creds_offer_restore "Este PC no tiene credenciales de estaciones (cambio de PC)" || true
+    if recovery_enabled; then
+      say "Recuperación de las estaciones registradas con la frase de recuperación del equipo:"
+      rc=0; creds_recover "$(seq -f 'WS-%02g' -s, 1 "${ws_n:-$MAX_WS}")" ${transfer[@]+"${transfer[@]}"} || rc=$?
+      case "$rc" in
+        0) ;;
+        3) say "AVISO: hay estaciones en uso en otro PC que no se han transferido: no se arrancarán aquí." ;;
+        *) die "recuperación no completada (ver mensajes anteriores). Repita: ./deploy/lab.sh setup pc2" ;;
+      esac
     else
-      say "Credenciales de estaciones en este PC: $have."
+      say "WM_Registry no tiene configurada la recuperación por frase (o no responde): se usa el mecanismo anterior."
+      local have
+      have="$(creds_run ro "" status --data /data --ws "$(seq -f 'WS-%02g' -s, 1 "$MAX_WS")" 2>/dev/null | grep -cE ' (OK|RESERVA)$' || true)"
+      if [ "${have:-0}" -eq 0 ]; then
+        creds_offer_restore "Este PC no tiene credenciales de estaciones (cambio de PC)" || true
+      else
+        say "Credenciales de estaciones en este PC: $have."
+      fi
     fi
   fi
   say "Preparación de $pc completada. Siguiente paso: ./deploy/lab.sh $pc up"
@@ -427,25 +447,54 @@ cmd_check() {
 
 # Comprobaciones previas al arranque. $2 = 1 para comprobar también los secretos de WM_W (pc1).
 # Los fallos de red se clasifican (TIMEOUT, RECHAZADA, DNS, TLS, CERTIFICADO...) en deploy/lab_check.py.
+NET_TIMEOUTS=0
+net_check() {  # ejecuta una comprobación de red mostrando su salida y anotando si hubo [TIMEOUT]
+  local out rc=0
+  out="$(helper "$@" 2>&1)" || rc=$?
+  [ -n "$out" ] && printf '%s\n' "$out"
+  grep -q '\[TIMEOUT\]' <<< "$out" && NET_TIMEOUTS=$((NET_TIMEOUTS + 1))
+  return $rc
+}
+
+helper_stdin() {  # como helper, pero con la entrada estándar conectada (secretos por stdin, nunca argumentos)
+  docker run --rm -i --network host -v "$ROOT/deploy:/deploy:ro" "$IMAGE" python /deploy/lab_check.py "$@"
+}
+
+# Token de WM_W frente a Central sin efectos secundarios (GET /api/weather/auth). El token viaja por la
+# entrada estándar del ayudante. 0 aceptado o no verificable de antemano (Central antigua); 1 rechazado/red.
+check_weather_token() {
+  local rc=0
+  ( set -a; [ -f .env ] && . ./.env >/dev/null 2>&1; set +a; printf '%s\n' "$(trim "${WM_WEATHER_TOKEN:-}")" ) |
+    helper_stdin check-weather-token "http://$CENTRAL_HOST:$API_PORT" || rc=$?
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 7 ]
+}
+
 run_checks() {
   local pc="$1" secrets="${2:-1}" fail=0
+  NET_TIMEOUTS=0
   say "Comprobaciones de $pc:"
   if [ "$pc" = "pc2" ]; then
     verify_certs || fail=1
     if [ "$fail" -eq 0 ]; then
-      helper check-tls "$CENTRAL_HOST" "$CENTRAL_TLS_PORT" /certs/central_cert.pem || fail=1
-      helper check-https "https://$CENTRAL_HOST:$REGISTRY_PORT/api/stations" /certs/registry_cert.pem "$CENTRAL_HOST" || fail=1
+      net_check check-tls "$CENTRAL_HOST" "$CENTRAL_TLS_PORT" /certs/central_cert.pem || fail=1
+      net_check check-https "https://$CENTRAL_HOST:$REGISTRY_PORT/api/stations" /certs/registry_cert.pem "$CENTRAL_HOST" || fail=1
     fi
   elif [ "$secrets" = 1 ]; then
-    if env_has WM_WEATHER_TOKEN || [ -n "${WM_WEATHER_TOKEN:-}" ]; then echo "  WM_WEATHER_TOKEN: configurado (se valida al arrancar WM_W)"; else echo "  WM_WEATHER_TOKEN: FALTA (./deploy/lab.sh setup pc1)"; fail=1; fi
+    if env_has WM_WEATHER_TOKEN || [ -n "${WM_WEATHER_TOKEN:-}" ]; then echo "  WM_WEATHER_TOKEN: configurado"; else echo "  WM_WEATHER_TOKEN: FALTA (./deploy/lab.sh setup pc1)"; fail=1; fi
     if { [ -f WM_W/api_key.txt ] && grep -qvE '^\s*(#|$)' WM_W/api_key.txt; } || env_has OPENWEATHER_API_KEY || [ -n "${OPENWEATHER_API_KEY:-}" ]; then
       echo "  Clave de OpenWeather: configurada"; else echo "  Clave de OpenWeather: FALTA (./deploy/lab.sh setup pc1)"; fail=1; fi
   fi
-  helper check-http "http://$CENTRAL_HOST:$API_PORT/api/status" || fail=1
-  helper check-kafka "$KAFKA_BOOTSTRAP" || fail=1
+  net_check check-http "http://$CENTRAL_HOST:$API_PORT/api/status" || fail=1
+  if [ "$pc" = pc1 ] && [ "$secrets" = 1 ] && [ "$fail" -eq 0 ]; then
+    check_weather_token || fail=1
+  fi
+  net_check check-kafka "$KAFKA_BOOTSTRAP" || fail=1
+  if [ "$NET_TIMEOUTS" -gt 0 ]; then
+    helper check-egress || true
+  fi
   if [ "$fail" -ne 0 ]; then
-    say "Hay comprobaciones fallidas: no se arranca nada. [TIMEOUT] suele indicar que la red de este PC"
-    say "bloquea el puerto (pruebe otra red); [CERTIFICADO] nunca se ignora."
+    say "Hay comprobaciones fallidas: no se arranca nada. [TIMEOUT] = la red de este PC bloquea el puerto"
+    say "(pruebe otra red); [CERTIFICADO] nunca se ignora; RECHAZADO = token de WM_W distinto del de Central."
     return 1
   fi
   say "Todas las comprobaciones de $pc son correctas."
@@ -564,6 +613,20 @@ wm_w_delivery() {  # texto para el estado de WM_W (se conserva el formato "N WS 
   echo "$total WS en WM_W/$WM_W_CITIES_FILE, $ok notificadas a Central$( [ "$rej" != - ] && echo " | RECHAZADAS (token, HTTP 401): $rej")$( [ "$err" != - ] && echo " | SIN entregar: $err")$( [ "${pend:-0}" -gt 0 ] && echo " | $pend aún sin enviar")"
 }
 
+wm_w_ow_issue() {  # último fallo de OpenWeather de WM_W desde su arranque, clasificado ("" si no hay o ya se recuperó)
+  local last
+  last="$(logs_since_start wm-w | grep -E "Imposible acceder al clima|OpenWeather vuelve a responder" | tail -n 1)"
+  case "$last" in
+    ""|*"vuelve a responder"*) ;;
+    *"HTTP 401"*) echo "clave de OpenWeather INCORRECTA (HTTP 401): ./deploy/lab.sh setup pc1" ;;
+    *"HTTP 429"*) echo "límite de peticiones de OpenWeather superado (HTTP 429): menos ciudades distintas" ;;
+    *"HTTP 404"*) echo "ciudad no encontrada en OpenWeather: revise WM_W/$WM_W_CITIES_FILE" ;;
+    *"Conexión con OpenWeather no disponible"*)
+      echo "sin acceso a OpenWeather (red de este PC bloqueada o servicio caído): ./deploy/lab.sh check pc1" ;;
+    *) echo "respuesta de OpenWeather no válida (ver ./deploy/lab.sh logs wm-w)" ;;
+  esac
+}
+
 wm_w_all_delivered() { local t o r e p; read -r t o r e p < <(wm_w_counts); [ "${t:-0}" -gt 0 ] && [ "$o" = "$t" ]; }
 
 wait_wm_w_delivery() {  # espera al primer ciclo de WM_W (máx. WM_W_WAIT s) para no resumir antes de tiempo
@@ -571,6 +634,15 @@ wait_wm_w_delivery() {  # espera al primer ciclo de WM_W (máx. WM_W_WAIT s) par
   for i in $(seq 1 "${WM_W_WAIT:-20}"); do
     read -r t o r e p < <(wm_w_counts)
     [ "${p:-1}" -eq 0 ] && return 0
+    sleep 1
+  done
+}
+
+wait_stations_operational() {  # $1 = WS-01,WS-02: espera (máx. OPERATIONAL_WAIT s) a que Central las vea operativas
+  local i out
+  for i in $(seq 1 "${OPERATIONAL_WAIT:-15}"); do
+    out="$(helper check-stations "http://$CENTRAL_HOST:$API_PORT" "$1" 2>/dev/null)" || return 0
+    grep -qE '^WS-[0-9]{2} (SIN_ENGINE|SIN_MONITOR|NO_EXISTE)' <<< "$out" || return 0
     sleep 1
   done
 }
@@ -593,7 +665,7 @@ wait_engines_linked() {  # da unos segundos a los Engines recién arrancados par
 #               por WM_Registry, certificado de Central no válido o baja voluntaria
 #   PENDIENTE   aún no autenticado o reintentando (red, Registry o Central no accesibles)
 MON_AUTH_OK='Autenticado en Central|Re-autenticación exitosa'
-MON_AUTH_FATAL='DENEGÓ la autenticación: credencial inválida|RECHAZÓ la autenticación: claves revocadas|REVOCÓ las claves|WM_Registry RECHAZÓ el alta|Certificado de WM_Central NO VÁLIDO|DENEGÓ la autenticación: token caducado|Estación dada de baja en WM_Registry'
+MON_AUTH_FATAL='DENEGÓ la autenticación: credencial inválida|se ha TRANSFERIDO a otro equipo|RECHAZÓ la autenticación: claves revocadas|REVOCÓ las claves|WM_Registry RECHAZÓ el alta|Certificado de WM_Central NO VÁLIDO|DENEGÓ la autenticación: token caducado|Estación dada de baja en WM_Registry'
 MON_AUTH_LOST='Imposible conectar con WM_Central|Se perdió la conexión|WM_Registry no responde|Fallo de conexión segura con WM_Registry|DENEGÓ la autenticación'
 monitor_auth_state() {
   logs_since_start "$1" | awk -v ok="$MON_AUTH_OK" -v fatal="$MON_AUTH_FATAL" -v lost="$MON_AUTH_LOST" '
@@ -625,6 +697,8 @@ wait_monitors_auth() {  # espera (en paralelo, máx. MONITOR_AUTH_WAIT s) a que 
           MON_FATAL["$c"]="${st#*|}"
           local hint="./deploy/lab.sh creds status y ./deploy/lab.sh logs $c"
           [[ "${st#*|}" == *revoca* || "${st#*|}" == *REVOC* ]] && hint="claves revocadas: renueve desde el menú del Monitor con 'k' (./deploy/lab.sh attach $c)"
+          [[ "${st#*|}" == *TRANSFERIDO* ]] && hint="la identidad se transfirió a otro PC; para traerla aquí: ./deploy/lab.sh recover"
+          [[ "${st#*|}" == *"credencial inválida"* ]] && hint="credencial no vigente: ./deploy/lab.sh recover (frase de recuperación del equipo)"
           add_error "$c: rechazo definitivo (${st#*|}). Su Engine NO se arranca. Qué hacer: $hint" ;;
         *) still+=("$c") ;;
       esac
@@ -734,7 +808,7 @@ print_plan() {
 
 cmd_status() {  # estado del contenedor, autenticación/enlace/entregas y, si algo falla, su último aviso
   local pc="$1"; shift
-  local comps c name state detail last bad=0 ok st
+  local comps c name state detail last bad=0 ok st ow
   if [ $# -gt 0 ]; then comps="$(expand_components "$pc" "$@")" || exit 1; else comps="$(components_of "$pc")"; fi
   printf "%-8s %-16s %-26s %s\n" "COMPON." "CONTENEDOR" "ESTADO" "DETALLE"
   for c in $comps; do
@@ -743,7 +817,8 @@ cmd_status() {  # estado del contenedor, autenticación/enlace/entregas y, si al
     detail=""; ok=1
     if [ "$(state_of "$c")" = "running" ]; then
       case "$c" in
-        wm-w)  detail="$(wm_w_delivery)"; wm_w_all_delivered || ok=0 ;;
+        wm-w)  detail="$(wm_w_delivery)"; wm_w_all_delivered || ok=0
+               ow="$(wm_w_ow_issue)"; [ -n "$ow" ] && { detail+=" | OpenWeather: $ow"; ok=0; } ;;
         fo*)   detail="$(id_of "$c")" ;;
         *-m)   st="$(monitor_auth_state "$c")"
                case "${st%%|*}" in
@@ -796,6 +871,24 @@ summary() {  # resumen final de 'up' / 'start': contenedores, autenticación, en
     printf "  %-34s %s\n" "Monitors autenticados en Central:" "$m_auth/$m_req"
     printf "  %-34s %s\n" "Engines enlazados con su Monitor:" "$e_link/$e_req"
     [ "$m_auth" = "$m_req" ] && [ "$e_link" = "$e_req" ] || rc=1
+    local ws_ids n_op=0 n_ws=0 line not_op=()
+    ws_ids="$(for c in $comps; do [[ "$c" == *-m ]] && id_of "${c%-m}"; done | paste -sd, -)"
+    if [ -n "$ws_ids" ]; then
+      wait_stations_operational "$ws_ids"
+      while read -r line; do
+        [[ "$line" =~ ^WS-[0-9]{2}\  ]] || continue
+        n_ws=$((n_ws + 1))
+        if [[ "$line" == *" OPERATIVA"* ]]; then n_op=$((n_op + 1)); else not_op+=("$line"); fi
+      done < <(helper check-stations "http://$CENTRAL_HOST:$API_PORT" "$ws_ids" 2>/dev/null)
+      if [ "$n_ws" -gt 0 ]; then
+        printf "  %-34s %s\n" "Estaciones operativas según Central:" "$n_op/$n_ws (Monitor conectado y Engine OK)"
+        [ ${#not_op[@]} -gt 0 ] && printf '    - %s\n' "${not_op[@]}"
+        [ "$n_op" = "$n_ws" ] || rc=1
+      else
+        printf "  %-34s %s\n" "Estaciones operativas según Central:" "no se pudo consultar API_Central"
+        rc=1
+      fi
+    fi
   else
     printf "  %-34s %s\n" "Operarios (FO) en marcha:" "$f_run/$f_req"
     if grep -qx wm-w <<< "$comps"; then
@@ -803,6 +896,9 @@ summary() {  # resumen final de 'up' / 'start': contenedores, autenticación, en
       read -r t o r e p < <(wm_w_counts)
       printf "  %-34s %s\n" "Notificaciones de WM_W aceptadas:" "$o/$t WS$( [ "$r" != - ] && echo " (Central RECHAZA el token: ./deploy/lab.sh setup pc1 --token)")"
       [ "$(state_of wm-w)" = running ] && wm_w_all_delivered || rc=1
+      local ow; ow="$(wm_w_ow_issue)"
+      printf "  %-34s %s\n" "Consultas de WM_W a OpenWeather:" "${ow:-correctas}"
+      [ -z "$ow" ] || rc=1
     fi
   fi
   [ "$n_run" = "$n_req" ] || rc=1
@@ -816,7 +912,7 @@ summary() {  # resumen final de 'up' / 'start': contenedores, autenticación, en
     printf '  - %s\n' "${ERRORS[@]}"
     rc=1
   fi
-  if [ ${#renewed[@]} -gt 0 ]; then
+  if [ ${#renewed[@]} -gt 0 ] && ! recovery_enabled; then
     say "Credenciales renovadas en esta sesión: ${renewed[*]}. Las copias .wmcred anteriores ya NO sirven para ellas:"
     say "       al terminar, './deploy/lab.sh pc2 stop' y acepte la copia cifrada (o ./deploy/lab.sh creds backup)."
   fi
@@ -1082,6 +1178,82 @@ creds_offer_restore() {  # $1 = texto del motivo; $2.. = opciones de restore. 0 
   done
 }
 
+# ------------------------------------------------------------------------------
+# Recuperación de estaciones con la frase de recuperación del equipo (WM_Registry POST /api/recover).
+# La frase se pide dentro del ayudante (terminal sin eco). Sin terminal se toma de WM_RECOVERY_PASSPHRASE y
+# se le pasa por la ENTRADA ESTÁNDAR (nunca como argumento ni como variable del contenedor). Nunca se guarda.
+# ------------------------------------------------------------------------------
+holder_id() {  # identificador NO secreto de este equipo (se guarda en deploy/lab_state.local, que se borra con el PC)
+  local f="$STATE_DIR/holder" h
+  if [ -r "$f" ] && h="$(head -1 "$f")" && [[ "$h" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then echo "$h"; return 0; fi
+  h="$(hostname -s 2>/dev/null | tr -cd 'A-Za-z0-9-' | cut -c1-24)"; h="${h:-pc}-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+  [[ "$h" =~ ^[A-Za-z0-9] ]] || h="pc$h"
+  mkdir -p "$STATE_DIR" 2>/dev/null && printf '%s\n' "$h" > "$f" 2>/dev/null || true
+  echo "$h"
+}
+
+RECOVERY_STATE=""
+recovery_enabled() {  # 0 si WM_Registry tiene la recuperación por frase configurada (consulta de solo lectura)
+  if [ -z "$RECOVERY_STATE" ]; then
+    registry_args
+    RECOVERY_STATE="DISABLED"
+    [ ${#REGISTRY_ARGS[@]} -gt 0 ] &&
+      RECOVERY_STATE="$(creds_run ro "" recovery-status "${REGISTRY_ARGS[@]}" </dev/null 2>/dev/null | tail -1)"
+  fi
+  [ "$RECOVERY_STATE" = ENABLED ]
+}
+
+creds_recover() {  # $1 = WS-01,WS-02...; $2.. = opciones (--transferir). Códigos de deploy/lab_creds.py
+  local ids="$1" rc=0; shift
+  registry_args
+  [ ${#REGISTRY_ARGS[@]} -gt 0 ] || { say "ERROR: falta el certificado autorizado de WM_Registry: ./deploy/lab.sh setup pc2"; return 1; }
+  local args=(recover --data /data --ws "$ids" --holder "$(holder_id)" --api "http://$CENTRAL_HOST:$API_PORT"
+              "${REGISTRY_ARGS[@]}" "$@")
+  if [ -t 0 ] && [ -t 1 ]; then
+    creds_run rw "" "${args[@]}" || rc=$?   # terminal directo: la frase se pide sin eco (docker run -it)
+  elif [ -t 0 ]; then
+    # Salida redirigida (p. ej. a un log): la frase se lee aquí sin eco y se pasa por la entrada estándar
+    local phrase=""
+    read -rsp "[lab] Frase de recuperación del equipo (no se mostrará): " phrase; echo >&2
+    printf '%s\n' "$phrase" | creds_run rw "" "${args[@]}" || rc=$?
+    phrase=""
+  elif [ -n "${WM_RECOVERY_PASSPHRASE:-}" ]; then
+    printf '%s\n' "$WM_RECOVERY_PASSPHRASE" | creds_run rw "" "${args[@]}" || rc=$?
+  else
+    say "ERROR: para recuperar estaciones hace falta un terminal (la frase se pide sin mostrarla)."
+    return 1
+  fi
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || case "$rc" in
+    2) say "Frase de recuperación incorrecta: no se ha modificado nada." ;;
+    4) say "WM_Registry no accesible: no se ha podido recuperar nada (./deploy/lab.sh check pc2)." ;;
+    6) say "La recuperación por frase no está configurada en WM_Registry (README: 'Frase de recuperación')." ;;
+    7) say "Demasiados intentos fallidos: espere unos minutos y repita." ;;
+  esac
+  return "$rc"
+}
+
+cmd_recover() {
+  local ids="" extra=() a
+  while [ $# -gt 0 ]; do
+    a="$1"
+    case "$a" in
+      --ws) [ $# -ge 2 ] || die "--ws necesita un número"; check_count "$2" "$MAX_WS" --ws; ids="$(seq -f 'WS-%02g' -s, 1 "$((10#$2))")"; shift ;;
+      --transferir) extra+=(--transferir) ;;
+      --todas) extra+=(--todas) ;;
+      WS-*|ws-*|ws[0-9]*) ids="$a" ;;
+      *) die "uso: ./deploy/lab.sh recover [--ws N | WS-01,WS-03] [--transferir]" ;;
+    esac
+    shift
+  done
+  [ -n "$ids" ] || ids="$(seq -f 'WS-%02g' -s, 1 "$MAX_WS")"
+  need_docker recover
+  ensure_image
+  verify_certs >/dev/null || die "certificados ausentes o no autorizados: ejecute ./deploy/lab.sh setup pc2"
+  local rc=0; creds_recover "$ids" ${extra[@]+"${extra[@]}"} || rc=$?
+  [ "$rc" -eq 0 ] && say "Listo. Siguiente paso: ./deploy/lab.sh pc2 up --ws N (los Monitores en marcha adoptan la credencial nueva solos)."
+  return "$rc"
+}
+
 declare -A CRED_STATE=()
 creds_classify() {  # $1 = WS-01,WS-02...: rellena CRED_STATE con el estado real (activa las de reserva vigentes)
   local ws st
@@ -1119,15 +1291,23 @@ creds_preflight() {  # antes de arrancar Monitores: $@ = WS-NN que se van a arra
     [ -n "$registered" ] && why+=" registradas en WM_Registry pero sin credencial en este PC: $registered;"
     [ -n "$inactive" ] && why+=" inactivas en WM_Registry: $inactive;"
     [ -n "$(creds_list FALTA_DESCONOCIDO | xargs)" ] && why+=" sin credencial y WM_Registry no accesible: $(creds_list FALTA_DESCONOCIDO | xargs);"
-    if creds_offer_restore "${why%;}" --solo "$ids"; then
-      creds_classify "$ids"   # se repite la comprobación con lo restaurado
+    local fixed=1
+    if [ -n "$stale$registered" ] && recovery_enabled; then
+      say "${why%;}."
+      say "Se recuperan con la frase de recuperación del equipo:"
+      creds_recover "$(echo $stale $registered | tr ' ' ',')" && fixed=0 || { [ $? -eq 3 ] && fixed=0; }
+    elif creds_offer_restore "${why%;}" --solo "$ids"; then
+      fixed=0
+    fi
+    if [ "$fixed" -eq 0 ]; then
+      creds_classify "$ids"   # se repite la comprobación con lo recuperado/restaurado
       stale="$(creds_list NO_VIGENTE | xargs)"; registered="$(creds_list FALTA_REGISTRADA | xargs)"
       inactive="$(creds_list INACTIVA | xargs)"; unknown="$(creds_list FALTA_DESCONOCIDO SIN_COMPROBAR | xargs)"
     fi
   fi
   # Rechazo seguro: estas WS no se arrancan (ni su Engine). Las demás siguen con normalidad.
-  for ws in $stale; do BLOCKED_WS["$ws"]="su credencial NO es la vigente en WM_Registry (se renovó en otro PC). Restaure la copia .wmcred más reciente: ./deploy/lab.sh creds restore FICHERO"; done
-  for ws in $registered; do BLOCKED_WS["$ws"]="registrada en WM_Registry y sin credencial en este PC. Restaure la copia .wmcred (./deploy/lab.sh creds restore FICHERO); si se perdió, solo queda la baja administrativa manual (README)"; done
+  for ws in $stale; do BLOCKED_WS["$ws"]="su credencial NO es la vigente en WM_Registry (se renovó o transfirió en otro PC). Recupérela con la frase del equipo: ./deploy/lab.sh recover $ws"; done
+  for ws in $registered; do BLOCKED_WS["$ws"]="registrada en WM_Registry y sin credencial en este PC. Recupérela con la frase del equipo: ./deploy/lab.sh recover $ws"; done
   for ws in $inactive; do BLOCKED_WS["$ws"]="figura inactiva en WM_Registry"; done
   [ -n "$unknown" ] && say "AVISO: WM_Registry no accesible: no se ha podido comprobar la credencial de $unknown. Se arrancan y el resumen dirá si se autentican."
   return 0
@@ -1161,6 +1341,10 @@ creds_backup() {  # $1 = carpeta ("" = por defecto); $2.. = opciones. Nunca sobr
 
 offer_session_backup() {  # tras 'pc2 stop|down': si ya no queda ningún Monitor en marcha, ofrece la copia cifrada
   [ -z "$(running_monitors)" ] || return 0
+  if recovery_enabled; then
+    say "Fin de sesión: no hace falta copiar credenciales (se recuperan con la frase del equipo en el próximo PC)."
+    return 0
+  fi
   local have ans
   have="$(creds_run ro "" status --data /data --ws "$(seq -f 'WS-%02g' -s, 1 "$MAX_WS")" 2>/dev/null | grep -cE ' (OK|RESERVA)$' || true)"
   [ "${have:-0}" -gt 0 ] || return 0
@@ -1230,6 +1414,7 @@ cmd_creds() {
 # ------------------------------------------------------------------------------
 case "${1:-}" in
   creds)  shift; cmd_creds "$@" ;;
+  recover) shift; cmd_recover "$@" ;;
   setup)  shift; cmd_setup "$@" ;;
   check)  shift; cmd_check "$@" ;;
   pc1|pc2) cmd_pc "$@" ;;

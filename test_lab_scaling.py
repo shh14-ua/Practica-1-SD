@@ -367,6 +367,7 @@ def docker_available():
 
 RUN_DOCKER = os.getenv("WM_LAB_DOCKER_TEST") == "1"
 IMG, PFX = "wm_lab_test", "wmlab"
+PFX2 = "wmlabpcb"   # segundo "PC" del laboratorio (mismo Docker, otro prefijo y otros puertos locales)
 
 FAKE_OW = r'''
 import http.server, json, os, threading, time, urllib.parse
@@ -404,12 +405,18 @@ def pump(t):
         if r:
             try: os.read(fd, 65536)
             except OSError: return
-pump(1.0)
+pump(2.0)
 for c in cmds:
     os.write(fd, (c + "\r").encode()); pump(1.0)
 os.write(fd, b"\x10\x11"); pump(1.0)
-try: os.waitpid(pid, 0)
-except ChildProcessError: pass
+end = time.time() + 20
+while time.time() < end:
+    try:
+        if os.waitpid(pid, os.WNOHANG)[0]: break
+    except ChildProcessError: break
+    pump(0.5)
+else:
+    os.kill(pid, 9); os.waitpid(pid, 0)
 '''
 
 
@@ -426,7 +433,8 @@ class LabScalingDockerTests(unittest.TestCase):
     def setUpClass(cls):
         if not docker_available():
             raise unittest.SkipTest("Docker no disponible")
-        existing = sh(f"docker ps -a --filter name={PFX}_ --format '{{{{.Names}}}}'").stdout.split()
+        existing = sh(f"docker ps -a --filter name={PFX}_ --format '{{{{.Names}}}}'").stdout.split() + \
+            sh(f"docker ps -a --filter name={PFX2}_ --format '{{{{.Names}}}}'").stdout.split()
         if existing:
             raise unittest.SkipTest(f"ya existen contenedores {PFX}_*: {existing[:5]} (no se tocan)")
         cls.tmp = tempfile.mkdtemp(prefix="wm_labtest_")
@@ -467,6 +475,7 @@ class LabScalingDockerTests(unittest.TestCase):
         import secrets
         weather = secrets.token_urlsafe(24)
         env = dict(os.environ, WMT_ADMIN=secrets.token_urlsafe(24), WMT_WEATHER=weather)
+        cls.admin_token = env["WMT_ADMIN"]
         sh(f"docker run -d --name {PFX}_central --network host -v {cls.stack}:/data -e WM_ADMIN_TOKEN=\"$WMT_ADMIN\" "
            f"-e WM_WEATHER_TOKEN=\"$WMT_WEATHER\" -e WM_REGISTRY_URL=https://127.0.0.1:5521 "
            f"-e WM_REGISTRY_CA=/data/certs/registry_cert.pem {IMG} python WM_Central/WM_Central.py 5011 127.0.0.1:19094 "
@@ -493,7 +502,8 @@ class LabScalingDockerTests(unittest.TestCase):
 
     @classmethod
     def _cleanup(cls):
-        names = sh(f"docker ps -a --filter name={PFX}_ --format '{{{{.Names}}}}'", check=False).stdout.split()
+        names = sh(f"docker ps -a --filter name={PFX}_ --format '{{{{.Names}}}}'", check=False).stdout.split() + \
+            sh(f"docker ps -a --filter name={PFX2}_ --format '{{{{.Names}}}}'", check=False).stdout.split()
         if names:
             sh("docker rm -f " + " ".join(names), check=False, timeout=300)
         shutil.rmtree(getattr(cls, "tmp", ""), ignore_errors=True)
@@ -608,6 +618,91 @@ class LabScalingDockerTests(unittest.TestCase):
         self.assertIn("ws06 ws07 ws08", r.stdout)
         self.assertEqual(len(sh(f"docker ps --filter name={PFX}_ws --format x").stdout.split()), 40)
         print("  -> TEST 20 SUPERADO: 1 -> 7 -> 20 FO/WS reales, autenticación, enlace, clima, 20 riegos simultáneos y persistencia.")
+
+    def api_post(self, path, body):
+        code = ("import json,os,sys,urllib.request;req=urllib.request.Request('http://127.0.0.1:8091%s',"
+                "data=sys.stdin.read().encode(),method='POST',headers={'Content-Type':'application/json',"
+                "'X-Admin-Token':os.environ['T']});print(urllib.request.urlopen(req,timeout=5).read().decode())" % path)
+        r = subprocess.run(["docker", "run", "--rm", "-i", "--network", "host", "-e", "T", IMG, "python", "-c", code],
+                           input=json.dumps(body), capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, T=self.admin_token))
+        assert r.returncode == 0, r.stdout + r.stderr
+        return json.loads(r.stdout)
+
+    def test_21_ephemeral_pcs_recovery_transfer_and_scaling_1_5_6_10_20(self):
+        """PC apagado sin copia -> PC limpio recupera con la frase -> 1, 5, 6, 10 y 20 WS operativas ->
+        transferencia a mitad de sesión al otro PC sin bucles -> riego y revocación con 'k'."""
+        import secrets
+        phrase = "frase " + secrets.token_urlsafe(18)
+        # 0. Administración (una vez): frase de recuperación en el Registry (por stdin, nunca argumento)
+        r = subprocess.run(["docker", "exec", "-i", f"{PFX}_registry", "python", "WM_Registry/WM_Registry.py",
+                            "--db", "/data/registry.db", "--set-recovery-passphrase"],
+                           input=phrase + "\n", capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn(phrase, r.stdout + r.stderr)
+        hist_before = len(self.api("/api/history"))
+        # 1. Fin de sesión del PC A: se apaga SIN copia (se borran sus credenciales) y pasan "días"
+        r = self.lab("pc2", "down"); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no hace falta copiar credenciales", r.stdout)
+        sh(f"docker run --rm -v {self.repo}/data:/d {IMG} rm -rf /d/credentials /d/credentials_reserva /d/engine_state")
+        sh(f"docker exec {PFX}_registry python -c \"import sqlite3;c=sqlite3.connect('/data/registry.db');"
+           f"c.execute(\\\"UPDATE registry_stations SET expires_at='2026-01-01T00:00:00'\\\");c.commit()\"")
+        # 2. PC B completamente limpio: copia sin data/, sin estado y con otros puertos locales
+        repo2 = os.path.join(self.tmp, "repo_pc_b")
+        shutil.copytree(self.repo, repo2, ignore=shutil.ignore_patterns("data", "lab_state.local", ".env", "api_key.txt",
+                                                                        "ciudades_despliegue.json"))
+        with open(os.path.join(repo2, "deploy", "lab.local.conf"), "a") as f:
+            f.write('WS_PORT_BASE="6100"\n')
+        env2 = {"WM_IMAGE": IMG, "WM_LAB_PREFIX": PFX2}
+        lab2 = lambda *a, **kw: run_lab(*a, cwd=repo2, env_extra={**env2, **kw}, timeout=900)
+        r = lab2("setup", "pc2", WM_RECOVERY_PASSPHRASE=phrase)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertEqual(out.count(": RECUPERADA"), 20, out)
+        self.assertNotIn(phrase, out)
+        for n in (1, 5, 6, 10, 20):
+            r = lab2("pc2", "up", "--ws", str(n))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertRegex(r.stdout, rf"Estaciones operativas según Central:\s+{n}/{n}")
+        stations = {s["id"]: s for s in self.api("/api/stations")}
+        self.assertTrue(all(stations[f"WS-{i:02d}"]["monitor_connected"] for i in range(1, 21)))
+        # 3. Cambio de PC a mitad de sesión: WS-01 y WS-02 vuelven al PC A (transferencia confirmada)
+        r = run_lab("recover", "WS-01,WS-02", cwd=self.repo,
+                    env_extra={**self.env, "WM_RECOVERY_PASSPHRASE": phrase})
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("ACTIVA en otro equipo", r.stdout)
+        r = run_lab("recover", "WS-01,WS-02", "--transferir", cwd=self.repo,
+                    env_extra={**self.env, "WM_RECOVERY_PASSPHRASE": phrase})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("TRANSFERIDA a este equipo"), 2, r.stdout)
+        r = self.lab("pc2", "up", "--ws", "2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"Estaciones operativas según Central:\s+2/2")
+        self._wait(lambda: "TRANSFERIDO" in sh(f"docker logs {PFX2}_ws01_m 2>&1", check=False).stdout, 30)
+        st = lab2("pc2", "status", "ws01")
+        self.assertNotEqual(st.returncode, 0)
+        self.assertIn("rechazo definitivo", st.stdout)
+        # Sin bucle de expulsiones: WS-01 sigue conectada con el Monitor del PC A durante 15 s
+        auth_a = sh(f"docker logs {PFX}_ws01_m 2>&1").stdout.count("Autenticado en Central")
+        for _ in range(15):
+            self.assertTrue({s["id"]: s for s in self.api("/api/stations")}["WS-01"]["monitor_connected"])
+            time.sleep(1)
+        self.assertEqual(sh(f"docker logs {PFX}_ws01_m 2>&1").stdout.count("Autenticado en Central"), auth_a)
+        self.assertEqual(sh(f"docker logs {PFX2}_ws01_m 2>&1").stdout.count("TRANSFERIDO"), 1, "el antiguo no reintenta")
+        # 4. Riego en la estación transferida (FO del PC 1) y la WS-03 del PC B sigue operativa
+        self.menu("fo01", "r WS-01 5")
+        self._wait(lambda: self.watering_done("fo01", "WS-01", since="60s"), 60)
+        self.assertTrue({s["id"]: s for s in self.api("/api/stations")}["WS-03"]["monitor_connected"])
+        # 5. Restaurar claves desde Central y re-autenticación con la opción 'k' del Monitor
+        self.api_post("/api/action", {"action": "revoke_keys", "ws": "WS-01"})
+        self._wait(lambda: {s["id"]: s for s in self.api("/api/stations")}["WS-01"]["status"] == "FUERA DE SERVICIO", 20)
+        self.menu("ws01_m", "k")
+        self._wait(lambda: {s["id"]: s for s in self.api("/api/stations")}["WS-01"]["status"] == "DISPONIBLE", 30)
+        # 6. Historial conservado
+        self.assertGreaterEqual(len(self.api("/api/history")), hist_before + 1)
+        lab2("pc2", "down")
+        print("  -> TEST 21 SUPERADO: PC sin copia -> PC limpio recupera 20 WS; 1/5/6/10/20 operativas; transferencia "
+              "sin bucles; riego y 'k' tras revocar; historial conservado.")
 
     def _report_resources(self, stats):
         groups = {}
