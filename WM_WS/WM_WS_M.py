@@ -397,6 +397,14 @@ class WSMonitor:
                 except Exception: pass
             return False
 
+    @staticmethod
+    def _is_plaintext_control_reply(resp: str) -> bool:
+        """Respuestas de Central que pueden llegar sin cifrar (siempre dentro de TLS) porque no hay una
+        clave común con la que cifrarlas: revocación de claves (STATUS#REVOKED) y errores de control
+        STATUS#KO (clave inválida / fallo de integridad, no autenticado, mensaje no cifrado...).
+        Las respuestas operativas (OK, OK#BLOCKED...) deben llegar cifradas."""
+        return resp.startswith("STATUS#REVOKED") or resp.startswith("STATUS#KO#")
+
     def send_to_central(self, msg: str) -> bool:
         """
         Envía un mensaje a CENTRAL cifrándolo simétricamente si la clave está activa.
@@ -422,6 +430,13 @@ class WSMonitor:
                         self.channel_bad_key = True
                         self.log("Mensajes con WM_Central no comprensibles. Error al descifrar respuesta de Central (discrepancia de clave simétrica).")
                         return False
+                elif not self._is_plaintext_control_reply(resp):
+                    # Respuesta operativa sin cifrar: no se aplica. Se descarta la sesión para que el
+                    # siguiente envío se re-autentique por TLS y obtenga una clave nueva.
+                    self.log("Respuesta de WM_Central sin cifrar rechazada: se exige cifrado simétrico. "
+                             "Se restablece la sesión con Central.")
+                    self._close_central_sock()
+                    return False
 
                 # Detección de fallo de integridad / clave distinta reportado por Central
                 if "Fallo de integridad" in resp or "Mensajes no comprensibles" in resp:

@@ -727,6 +727,18 @@ class WMCentral:
                 self.log(f"Identidad de {ws_id} transferida en WM_Registry (epoch {epoch}): sesión anterior invalidada.",
                          ws_id=ws_id)
 
+    def _reject_plaintext_message(self, ws_id: str, client_ip: str, cmd: str) -> str:
+        """Rechaza un mensaje operativo recibido sin cifrar de una WS ya autenticada. Se audita con
+        frecuencia limitada (no inunda la auditoría) y se responde en claro con un código de control:
+        el emisor no ha usado la clave, así que no hay garantía de que pueda descifrar la respuesta."""
+        cmd = (cmd or "")[:20]  # texto recibido sin validar: solo se registra un prefijo corto
+        if self._audit_throttled(ws_id, client_ip, "REJECTED_PLAINTEXT", "NO_CIFRADO",
+                                 f"Mensaje {cmd or '?'} de {ws_id} rechazado: los mensajes operativos "
+                                 f"deben llegar cifrados con la clave simétrica de la estación."):
+            self.log(f"Mensaje {cmd or '?'} sin cifrar rechazado: se exige cifrado simétrico tras la autenticación.",
+                     ws_id=ws_id)
+        return "STATUS#KO#NOT_ENCRYPTED#Mensaje rechazado: debe ir cifrado con la clave simetrica de la estacion"
+
     def _deny_registry_auth(self, st_id: str, client_ip: str, reason: str) -> str:
         """Audita y responde una autenticación denegada por WM_Registry según el motivo."""
         if reason == "EXPIRED":
@@ -1535,6 +1547,12 @@ class WMCentral:
                 sym_key = self.station_keys.get(station_id)
                 if not sym_key:
                     return "STATUS#REVOKED#Claves revocadas. Se requiere re-autenticacion"
+
+                # Tras la autenticación todo mensaje operativo debe llegar cifrado con la clave de la WS:
+                # uno en claro no se procesa (ni cuenta como latido). La sesión no se corta: los
+                # siguientes mensajes cifrados se atienden con normalidad.
+                if not incoming_was_encrypted:
+                    return self._reject_plaintext_message(station_id, client_ip, cmd)
 
                 def make_reply(reply_text: str) -> str:
                     if incoming_was_encrypted and sym_key:
