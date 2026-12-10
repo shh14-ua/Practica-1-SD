@@ -29,7 +29,7 @@ from common import (
     install_menu_redraw,
     TOPIC_REQUESTS, TOPIC_REPLIES, TOPIC_STATUS,
     make_producer, send_kafka, make_consumer, parse_addr,
-    COLOR_BOLD, COLOR_RESET, format_status
+    COLOR_BOLD, COLOR_RESET, format_station_status, station_accepts_waterings, station_incident_text
 )
 
 class FieldOperator:
@@ -261,9 +261,9 @@ class FieldOperator:
     # LISTADO DE ESTACIONES DISPONIBLES
     # --------------------------------------------------------------------------
     def list_stations(self):
-        print("\n" + "=" * 70)
+        print("\n" + "=" * 78)
         print(f" {COLOR_BOLD}ESTACIONES DE RIEGO EN LA RED{COLOR_RESET}")
-        print("=" * 70)
+        print("=" * 78)
         if not self.stations_status:
             print("  (Aún no se ha recibido información de estado desde CENTRAL)")
             if self.duplicate_id:
@@ -272,13 +272,23 @@ class FieldOperator:
         else:
             if self.last_central_status_ts and (time.time() - self.last_central_status_ts > 8.0):
                 print("  \033[91;1m[AVISO] Imposible conectar con WM_Central (datos en caché sin actualizar)\033[0m")
-            print(f"{'ID':<8}{'UBICACIÓN':<22}{'ESTADO':<22}{'CAUDAL':>10}")
-            print("-" * 70)
+            print(f"{'ID':<8}{'UBICACIÓN':<22}{'ESTADO':<22}{'NUEVOS RIEGOS':<16}{'CAUDAL':>10}")
+            print("-" * 78)
+            incidents = []
             for s in sorted(self.stations_status, key=lambda x: x["id"]):
-                colored_st = format_status(s["status"])
+                colored_st = format_station_status(s)
+                incident = station_incident_text(s)
+                if incident:
+                    incidents.append(incident)
+                    admits = f"\033[91;1m{'NO (cifrado)':<16}\033[0m"
+                else:
+                    admits = f"{'Admite' if station_accepts_waterings(s) else 'No':<16}"
                 flow_s = f"{s.get('flow', 0.0):.1f} L/m" if s["status"] == "REGANDO" else "—"
-                print(f"{s['id']:<8}{s['location'][:20]:<22}{colored_st:<31}{flow_s:>10}")
-        print("=" * 70 + "\n")
+                pad = " " * max(1, 20 - len(str(s["status"])))  # el color no ocupa columnas
+                print(f"{s['id']:<8}{s['location'][:20]:<22}{colored_st}{pad}{admits}{flow_s:>10}")
+            for text in incidents:
+                print(f"  \033[91;1m[INCIDENCIA] {text}\033[0m")
+        print("=" * 78 + "\n")
 
     # --------------------------------------------------------------------------
     # MENÚ INTERACTIVO EN CONSOLA

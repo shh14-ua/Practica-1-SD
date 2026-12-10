@@ -302,6 +302,14 @@ class WeatherControlOffice:
             return None, "SIN_RED"
 
     @staticmethod
+    def format_temp(temp) -> str:
+        """Temperatura para mostrar: 2 decimales, igual que el Front. Solo presentación: las alertas
+        se deciden con el valor original de OpenWeather (que Central recibe sin redondear)."""
+        if isinstance(temp, bool) or not isinstance(temp, (int, float)):
+            return str(temp)
+        return f"{float(temp):.2f}"
+
+    @staticmethod
     def interpret_openweather(ws_id: str, city: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Clima a partir de la respuesta de OpenWeather (main.temp y weather[0].main / campo 'rain').
         Criterio del enunciado: alerta si la temperatura baja de 0 ºC o llueve. None si faltan datos."""
@@ -319,7 +327,7 @@ class WeatherControlOffice:
         is_freezing = temp < 0.0
         reasons = []
         if is_freezing:
-            reasons.append(f"Temperatura bajo cero ({temp:.1f}ºC)")
+            reasons.append(f"Temperatura bajo cero ({WeatherControlOffice.format_temp(temp)}ºC)")
         if has_rain:
             reasons.append(f"Precipitaciones ({desc or cond})")
         return {
@@ -340,7 +348,7 @@ class WeatherControlOffice:
         cond = "Rain" if is_raining else ("Clear" if temp >= 0 else "Snow")
         reason = []
         if temp < 0.0:
-            reason.append(f"Temperatura de congelación ({temp:.1f}ºC)")
+            reason.append(f"Temperatura de congelación ({self.format_temp(temp)}ºC)")
         if is_raining:
             reason.append("Lluvia detectada (precipitación activa)")
         return {
@@ -495,7 +503,7 @@ class WeatherControlOffice:
         if current_alert and prev_alert is not True:
             self.log(f"¡ALERTA CLIMÁTICA DETECTADA! [{ws_id} - {city}]: {weather['reason']}. Notificando a Central...")
         elif prev_alert is True and not current_alert:
-            self.log(f"Clima normalizado [{ws_id} - {city}]: {weather['temp']}ºC, {weather['condition']}. Notificando cancelación a Central...")
+            self.log(f"Clima normalizado [{ws_id} - {city}]: {self.format_temp(weather['temp'])}ºC, {weather['condition']}. Notificando cancelación a Central...")
         if prev_alert is True and not current_alert:
             self.cancel_alert(ws_id)
         # Estado climático actual en cada ciclo (aunque no cambie): Central recupera las alertas
@@ -666,7 +674,7 @@ class WeatherControlOffice:
                             status_badge = "[ALERTA ADVERSA]" if alert else "[CLIMA OK]"
                             error = self.ow_errors.get(city.strip().lower())
                             extra = f" | SIN DATO ACTUAL: {self.OW_ERROR_TEXT.get(error, error)}" if error and ws_id not in self.manual_overrides else ""
-                            print(f"  • {ws_id:<7} | Ciudad: {city:<12} | Temp: {temp}ºC | Clima: {cond:<10} | {status_badge} ({reason}) [{src} {st.get('observed_at', '')}]{extra}")
+                            print(f"  • {ws_id:<7} | Ciudad: {city:<12} | Temp: {self.format_temp(temp)}ºC | Clima: {cond:<10} | {status_badge} ({reason}) [{src} {st.get('observed_at', '')}]{extra}")
                     print()
 
                 elif cmd == "c" and len(parts) >= 3:

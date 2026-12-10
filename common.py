@@ -193,6 +193,38 @@ def format_status(status: str) -> str:
     return f"{style} {status} {COLOR_RESET}"
 
 
+# Una WS DISPONIBLE con el canal cifrado en fallo conserva su estado operativo (máquina de estados del
+# enunciado), pero NO admite nuevos riegos: se muestra en amarillo (misma longitud de secuencia ANSI que
+# el verde, para no descuadrar las tablas) y con el motivo.
+STATUS_INCIDENT_STYLE = "\033[43;30m"
+
+
+def station_accepts_waterings(station: dict) -> bool:
+    """Disponibilidad efectiva para nuevos riegos según el snapshot de Central. Si Central no envía
+    'available_for_watering' (versión anterior), se deduce del estado y del fallo de canal."""
+    if "available_for_watering" in station:
+        return bool(station["available_for_watering"])
+    return station.get("status") == STATUS_AVAILABLE and not station.get("channel_error")
+
+
+def format_station_status(station: dict) -> str:
+    """Estado coloreado de una WS teniendo en cuenta su incidencia de cifrado."""
+    status = station.get("status", "")
+    if status == STATUS_AVAILABLE and station.get("channel_error"):
+        return f"{STATUS_INCIDENT_STYLE} {status} {COLOR_RESET}"
+    return format_status(status)
+
+
+def station_incident_text(station: dict) -> str:
+    """Texto de la incidencia de cifrado vigente de una WS ('' si no tiene)."""
+    err = station.get("channel_error")
+    if not isinstance(err, dict):
+        return ""
+    ws_id = station.get("id", "?")
+    return (f"Imposible conectar con {ws_id}. Mensajes no comprensibles (desde las {err.get('since', '?')}, "
+            f"{err.get('count', '?')} tramas rechazadas). WS no disponible para nuevos riegos.")
+
+
 # ==============================================================================
 # 3. APACHE KAFKA (TÓPICOS Y CONEXIÓN)
 # ==============================================================================

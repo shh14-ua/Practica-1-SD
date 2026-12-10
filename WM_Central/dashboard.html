@@ -832,8 +832,11 @@ function renderMap() {
     const isBlocked = st.status === "FUERA DE SERVICIO";
     const isAvailable = st.status === "DISPONIBLE";
 
+    // DISPONIBLE con el canal cifrado en fallo: no admite nuevos riegos (amarillo, igual que el Front)
+    const hasChannelErr = Boolean(st.channel_error);
     let color = "#64748b"; // Desconectada
-    if (isAvailable) color = "#22c55e";
+    if (isAvailable && hasChannelErr) color = "#eab308";
+    else if (isAvailable) color = "#22c55e";
     else if (isWatering) color = "#22c55e";
     else if (isLeak) color = "#ef4444";
     else if (isBlocked) color = "#f97316";
@@ -858,7 +861,7 @@ function renderMap() {
         ${selectHalo}
         <circle cx="${coords.x}" cy="${coords.y}" r="8" fill="${color}" stroke="#0b1120" stroke-width="2" />
         <text x="${coords.x + 12}" y="${coords.y + 4}" fill="${color}" font-size="11" font-weight="700" font-family="monospace">
-          ${st.id} ${isWatering ? '💧' : ''}
+          ${st.id} ${isWatering ? '💧' : ''}${hasChannelErr ? ' 🔐' : ''}
         </text>
       </g>
     `;
@@ -881,7 +884,8 @@ function renderTable() {
       <tr style="${isSelected ? 'background: rgba(56, 189, 248, 0.08);' : ''}" onclick="selectStation('${st.id}')">
         <td class="font-mono"><strong>${st.id}</strong></td>
         <td>${st.location}</td>
-        <td><span class="status-badge ${badgeCls}">${st.status}</span></td>
+        <td><span class="status-badge ${badgeCls}">${st.status}</span>${st.channel_error && st.status === 'DISPONIBLE'
+          ? `<div style="font-size: 0.74rem; color: #facc15; margin-top: 4px;">🔐 Mensajes no comprensibles: no admite nuevos riegos</div>` : ''}</td>
         <td class="font-mono">${flowText}</td>
         <td class="font-mono">${st.vol.toFixed(1)} L</td>
         <td>${st.operator || '—'}</td>

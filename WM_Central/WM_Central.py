@@ -38,6 +38,7 @@ if ROOT_DIR not in sys.path:
 from common import (
     STATUS_AVAILABLE, STATUS_WATERING, STATUS_LEAK, STATUS_OUT_OF_SERVICE, STATUS_OFFLINE,
     STATUS_STYLES, COLOR_RESET, COLOR_BOLD, COLOR_BLINK, format_status,
+    format_station_status, station_incident_text,
     server_handshake, serve_one_socket,
     TOPIC_REQUESTS, TOPIC_REPLIES, TOPIC_COMMANDS, TOPIC_EVENTS, TOPIC_STATUS,
     ensure_topics, make_producer, send_kafka, make_consumer,
@@ -800,6 +801,13 @@ class WMCentral:
             entry = self._integrity_failed_ws.get(ws_id)
             return dict(entry) if entry else None
 
+    def accepts_new_waterings(self, st: Dict[str, Any]) -> bool:
+        """Disponibilidad EFECTIVA para nuevos riegos, separada del estado operativo ("status"): una WS
+        DISPONIBLE con el canal cifrado en fallo conserva su estado (la máquina de estados del enunciado
+        no cambia), pero no admite riegos porque no entendería la orden (misma regla que request_watering)."""
+        with self.lock:
+            return st.get("status") == STATUS_AVAILABLE and st.get("id") not in self._integrity_failed_ws
+
     def revoke_station_keys(self, ws_id: str, source_ip: str = "CENTRAL", origin_note: str = "") -> bool:
         """Revoca las claves simétricas de una estación ante supuesta vulnerabilidad.
         La estación queda FUERA DE SERVICIO y obligada a re-autenticarse."""
@@ -1015,7 +1023,7 @@ class WMCentral:
             self.weather_status[clean_id] = w_entry
 
             if prev_w and prev_w.get("city") != city and city:
-                self.log(f"Ubicación meteorológica de {clean_id} actualizada en WM_W: {city} ({temp:.1f}ºC, {cond})", ws_id=clean_id)
+                self.log(f"Ubicación meteorológica de {clean_id} actualizada en WM_W: {city} ({temp:.2f}ºC, {cond})", ws_id=clean_id)
 
             if alert_active:
                 prev_alert_entry = self.weather_alerts.get(clean_id)
@@ -1032,7 +1040,7 @@ class WMCentral:
                         entity=clean_id,
                         source_ip=source_ip or "WM_W",
                         action="WEATHER_ALERT",
-                        description=f"Alerta climática en {city} ({temp:.1f}ºC, {cond}): {reason}",
+                        description=f"Alerta climática en {city} ({temp:.2f}ºC, {cond}): {reason}",
                         details="Orden de parada enviada. " + (
                             "El riego en curso terminará con normalidad; después, fuera de servicio."
                             if in_progress else "Estación quedará fuera de servicio.")
@@ -1074,7 +1082,7 @@ class WMCentral:
                         entity=clean_id,
                         source_ip=source_ip or "WM_W",
                         action="WEATHER_NORMAL",
-                        description=f"Cancelación de alerta en {city} ({temp:.1f}ºC, {cond}). Clima favorable restaurado.",
+                        description=f"Cancelación de alerta en {city} ({temp:.2f}ºC, {cond}). Clima favorable restaurado.",
                         details="Alerta cancelada: vuelve a servicio si su Monitor está conectado y no hay otro bloqueo."
                     )
                     self.log(f"Clima favorable restaurado para {clean_id} ({city}). Alerta cancelada.", ws_id=clean_id)
@@ -2092,22 +2100,29 @@ class WMCentral:
                     self.log(f"Aviso en consumidor Kafka ws_events ({exc}). Reintentando...")
                     time.sleep(2.0)
 
+    def _status_snapshot(self) -> List[Dict[str, Any]]:
+        """Snapshot del estado de todas las WS que se publica en Kafka (TOPIC_STATUS)."""
+        with self.lock:
+            return [
+                {
+                    "id": s["id"],
+                    "location": s["location"],
+                    "status": s["status"],
+                    "flow": s["flow"],
+                    "vol": s["vol"],
+                    "operator": s["operator"],
+                    # Incidencia del canal cifrado y disponibilidad efectiva para nuevos riegos
+                    # (los FO los muestran en 'l'; campos nuevos: un FO anterior los ignora)
+                    "channel_error": self.channel_error(s["id"]),
+                    "available_for_watering": self.accepts_new_waterings(s),
+                }
+                for s in self.stations.values()
+            ]
+
     def run_kafka_status_publisher(self):
         """Publica periódicamente el snapshot del estado de todas las estaciones en Kafka (TOPIC_STATUS)."""
         while self.running:
-            with self.lock:
-                snapshot = [
-                    {
-                        "id": s["id"],
-                        "location": s["location"],
-                        "status": s["status"],
-                        "flow": s["flow"],
-                        "vol": s["vol"],
-                        "operator": s["operator"]
-                    }
-                    for s in self.stations.values()
-                ]
-            send_kafka(self.producer, TOPIC_STATUS, snapshot)
+            send_kafka(self.producer, TOPIC_STATUS, self._status_snapshot())
             time.sleep(2.0)
 
     # --------------------------------------------------------------------------
@@ -2281,14 +2296,18 @@ class WMCentral:
                 elif stat == STATUS_OUT_OF_SERVICE: total_blocked += 1
                 elif stat == STATUS_OFFLINE: total_offline += 1
 
-                # Formateo de estado con su color exacto
-                status_colored = format_status(stat)
+                # Formateo de estado con su color exacto (amarillo si el canal cifrado falla)
+                view = dict(st, id=ws_id, channel_error=self.channel_error(ws_id))
+                status_colored = format_station_status(view)
                 # Si está regando, mostrar caudal y volumen parpadeando
                 flow_str = f"{st['flow']:>14.1f}"
                 vol_str = f"{st['vol']:>14.1f}"
                 op_str = st['operator'] or "—"
 
                 print(f"{ws_id:<9}{st['location'][:20]:<22}{status_colored:<31}{flow_str}{vol_str}  {op_str}")
+                incident = station_incident_text(view)
+                if incident:
+                    print(f"  \033[91;1m└─ [INCIDENCIA] {incident}\033[0m")
 
             print("-" * 95)
             print(f" Resumen: {total_available} Disponibles | {total_watering} Regando | "
@@ -2320,6 +2339,7 @@ class WMCentral:
             "central_block": bool(s.get("central_block")),
             # Estado del canal cifrado, separado del estado operativo ("status")
             "channel_error": self.channel_error(s["id"]),
+            "available_for_watering": self.accepts_new_waterings(s),
             "weather_alert": self.weather_alerts.get(s["id"]),
             "weather_info": self.weather_status.get(s["id"]),
             **self._registry_fields(s["id"]),
@@ -2659,6 +2679,7 @@ class WMCentral:
                                 item["has_key"] = (s["id"] in central_self.station_keys)
                                 item["keys_revoked"] = bool(s.get("keys_revoked"))
                                 item["channel_error"] = central_self.channel_error(s["id"])
+                                item["available_for_watering"] = central_self.accepts_new_waterings(s)
                                 item["weather_alert"] = central_self.weather_alerts.get(s["id"])
                                 item["weather_info"] = central_self.weather_status.get(s["id"])
                                 item.update(central_self._registry_fields(s["id"]))
@@ -3083,7 +3104,7 @@ class WMCentral:
                         if info:
                             badge = "[ALERTA ACTIVA]" if (wid in w_alerts or info.get("alert")) else "[CLIMA FAVORABLE]"
                             print(f"  • {wid:<7} | Ciudad: {info.get('city', '—'):<14} | "
-                                  f"Temp: {float(info.get('temp', 0.0)):>5.1f}ºC | Cond: {info.get('condition', '—'):<10} | "
+                                  f"Temp: {float(info.get('temp', 0.0)):>6.2f}ºC | Cond: {info.get('condition', '—'):<10} | "
                                   f"{badge} ({info.get('reason', '')})")
                         else:
                             loc = self.stations.get(wid, {}).get("location", "—")

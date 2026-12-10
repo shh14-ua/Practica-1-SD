@@ -20,6 +20,8 @@
     --color-leak: #ef4444;
     --color-blocked: #f97316;
     --color-offline: #64748b;
+    /* DISPONIBLE con incidencia de cifrado activa: no admite nuevos riegos */
+    --color-incident: #eab308;
   }
 
   * { box-sizing: border-box; }
@@ -148,6 +150,7 @@
   .dot-leak { background: var(--color-leak); box-shadow: 0 0 6px var(--color-leak); }
   .dot-blocked { background: var(--color-blocked); box-shadow: 0 0 6px var(--color-blocked); }
   .dot-offline { background: var(--color-offline); }
+  .dot-incident { background: var(--color-incident); box-shadow: 0 0 6px var(--color-incident); }
   .dot-weather { background: #38bdf8; box-shadow: 0 0 6px #38bdf8; }
   .dot-weather.alert { background: #f43f5e; box-shadow: 0 0 8px #f43f5e; animation: pulse 1.2s infinite; }
 
@@ -404,6 +407,7 @@
   .badge-FUGA { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid #ef4444; }
   .badge-FUERA_DE_SERVICIO { background: rgba(249, 115, 22, 0.2); color: #fb923c; border: 1px solid #f97316; }
   .badge-DESCONECTADA { background: rgba(100, 116, 139, 0.2); color: #94a3b8; border: 1px solid #64748b; }
+  .badge-INCIDENCIA { background: rgba(234, 179, 8, 0.2); color: #facc15; border: 1px solid #eab308; }
 
   @keyframes blink-anim { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
 
@@ -789,6 +793,7 @@
 
   <div class="summary-pills" id="pills-container">
     <div class="pill"><div class="pill-dot dot-available"></div><span id="cnt-available">0</span> Disp.</div>
+    <div class="pill" title="DISPONIBLES con incidencia de cifrado activa: no admiten nuevos riegos"><div class="pill-dot dot-incident"></div><span id="cnt-incident">0</span> Sin riegos 🔐</div>
     <div class="pill"><div class="pill-dot dot-watering"></div><span id="cnt-watering">0</span> Regando</div>
     <div class="pill"><div class="pill-dot dot-leak"></div><span id="cnt-leak">0</span> Fuga</div>
     <div class="pill"><div class="pill-dot dot-blocked"></div><span id="cnt-blocked">0</span> Fuera Svc.</div>
@@ -848,7 +853,7 @@
           <span class="legend-item"><span class="pill-dot dot-blocked"></span> Fuera Svc.</span>
           <span class="legend-item"><span class="pill-dot dot-offline"></span> Descon.</span>
           <span class="legend-item">❄️/🌧️ Alerta Clima</span>
-          <span class="legend-item">🔐 Error Canal</span>
+          <span class="legend-item"><span class="pill-dot dot-incident"></span> Disponible con error de cifrado (sin nuevos riegos) 🔐</span>
           <span class="legend-item">📍 Posiciones ilustrativas (esquema de la Práctica 1): la ubicación real figura en la ficha de cada estación</span>
         </div>
       </div>
@@ -1508,6 +1513,30 @@ function getBadgeClass(status) {
   return 'badge-' + String(status || 'DESCONECTADA').replace(/ /g, '_');
 }
 
+// Incidencia de cifrado en una WS DISPONIBLE: conserva su estado operativo (máquina de estados del
+// enunciado) pero no admite nuevos riegos. Central envía la disponibilidad efectiva en
+// available_for_watering; si no la envía (versión anterior) se deduce del estado y de channel_error.
+function hasCryptoIncident(s) {
+  return Boolean(s && s.channel_error) && s.status === "DISPONIBLE";
+}
+function stationAcceptsWaterings(s) {
+  if (!s) return false;
+  if (typeof s.available_for_watering === 'boolean') return s.available_for_watering;
+  return s.status === "DISPONIBLE" && !s.channel_error;
+}
+function getStationBadgeClass(s) {
+  return hasCryptoIncident(s) ? 'badge-INCIDENCIA' : getBadgeClass(s && s.status);
+}
+function channelErrorText(s) {
+  return `Imposible conectar con ${escapeHtml(s.id)}. Mensajes no comprensibles (desde las ${escapeHtml(s.channel_error.since)}, ${Number(s.channel_error.count)} tramas rechazadas). WS no disponible para nuevos riegos.`;
+}
+
+// Temperaturas: misma precisión que WM_W (2 decimales). Solo es presentación: las alertas se
+// deciden con el valor original de OpenWeather en WM_W y Central lo conserva sin redondear.
+function formatTemp(t) {
+  return Number(t).toFixed(2);
+}
+
 function weatherIconFor(wObj) {
   if (!wObj) return '⚠️';
   const cond = String(wObj.condition || '').toLowerCase();
@@ -1652,7 +1681,7 @@ function renderGlobalBanners() {
   const alertEntries = Object.entries(currentWeatherAlerts);
   if (alertEntries.length > 0) {
     const summary = alertEntries.map(([wsId, w]) =>
-      `${weatherIconFor(w)} ${escapeHtml(wsId)} [Ciudad WM_W: ${escapeHtml(w.city)}]: ${Number(w.temp).toFixed(1)}ºC — ${escapeHtml(w.reason)}`
+      `${weatherIconFor(w)} ${escapeHtml(wsId)} [Ciudad WM_W: ${escapeHtml(w.city)}]: ${formatTemp(w.temp)}ºC — ${escapeHtml(w.reason)}`
     ).join(' · ');
     banners.push(
       `<div class="banner-item banner-info">` +
@@ -1693,7 +1722,8 @@ function renderMap() {
     const weatherCity = getWeatherCity(s);
 
     let color = "#64748b"; // Desconectada
-    if (isAvailable) color = "#22c55e";
+    if (isAvailable && hasChannelErr) color = "#eab308"; // Disponible pero sin nuevos riegos (cifrado)
+    else if (isAvailable) color = "#22c55e";
     else if (isWatering) color = "#22c55e";
     else if (isLeak) color = "#ef4444";
     else if (isBlocked) color = "#f97316";
@@ -1724,7 +1754,8 @@ function renderMap() {
     if (hasChannelErr) icons += ' 🔐';
     else if (isRevoked) icons += ' 🚫';
 
-    const tooltip = `${s.id} · Ubicación física: ${s.location || 'Sin datos'} · Ciudad WM_W: ${weatherCity || 'Sin asignar'}`;
+    const tooltip = `${s.id} · Ubicación física: ${s.location || 'Sin datos'} · Ciudad WM_W: ${weatherCity || 'Sin asignar'}` +
+      (hasChannelErr ? ` · INCIDENCIA: mensajes no comprensibles, no admite nuevos riegos` : '');
 
     html += `
       <g class="station-node" onclick="selectStation('${escapeHtml(s.id)}')">
@@ -1807,14 +1838,14 @@ function renderDetails() {
     : '—';
 
   const badge = document.getElementById('detail-badge');
-  badge.className = 'status-badge ' + getBadgeClass(s.status);
-  badge.innerText = s.status;
+  badge.className = 'status-badge ' + getStationBadgeClass(s);
+  badge.innerText = hasCryptoIncident(s) ? `${s.status} · SIN NUEVOS RIEGOS 🔐` : s.status;
 
   // Alertas específicas de la estación seleccionada
   const alertBox = document.getElementById('detail-alerts');
   const alertRows = [];
   if (s.channel_error) {
-    alertRows.push(`<div class="alert-pill" style="margin-top:0;">🔐 Canal cifrado: mensajes no comprensibles desde las ${escapeHtml(s.channel_error.since)} (${Number(s.channel_error.count)} tramas)</div>`);
+    alertRows.push(`<div class="alert-pill" style="margin-top:0;">🔐 ${channelErrorText(s)}</div>`);
   }
   if (s.weather_alert) {
     alertRows.push(`<div class="alert-pill" style="margin-top:0;">${weatherIconFor(s.weather_alert)} Alerta Clima [Ciudad WM_W: ${escapeHtml(s.weather_alert.city)}]: ${escapeHtml(s.weather_alert.reason)}</div>`);
@@ -1882,7 +1913,7 @@ function renderDetails() {
   }
   if (wInfo && typeof wInfo.temp === 'number' && !isNaN(wInfo.temp)) {
     const color = s.weather_alert ? '#fca5a5' : '#86efac';
-    wEl.innerHTML = `<span style="color:${color};">${wInfo.temp.toFixed(1)}ºC (${escapeHtml(wInfo.condition || 'OK')})</span>`;
+    wEl.innerHTML = `<span style="color:${color};">${formatTemp(wInfo.temp)}ºC (${escapeHtml(wInfo.condition || 'OK')})</span>`;
   } else {
     wEl.innerHTML = `<span style="color: var(--text-muted);">Sin datos de WM_W</span>`;
   }
@@ -1914,7 +1945,9 @@ function renderStationsTable() {
           : `<span class="key-badge reg-pending">? WM_Registry no disponible${authText}</span>`);
 
     // 2. Estado de Activación y salud del Engine
-    const engineDetail = (s.status === "FUGA" && s.engine_reason)
+    const engineDetail = hasCryptoIncident(s)
+      ? `<div style="font-size: 0.74rem; color: #fca5a5; margin-top: 4px;">🔐 Incidencia de cifrado: mensajes no comprensibles. No admite nuevos riegos</div>`
+      : (s.status === "FUGA" && s.engine_reason)
       ? `<div style="font-size: 0.74rem; color: #fca5a5; margin-top: 4px;">⚠️ ${escapeHtml(s.engine_reason)}</div>`
       : (s.status === "FUERA DE SERVICIO"
           ? `<div style="font-size: 0.74rem; color: #fdba74; margin-top: 4px;">🔒 Desactivada / Bloqueada</div>`
@@ -1932,7 +1965,7 @@ function renderStationsTable() {
     const wData = getWeatherDataForStation(s);
     const wCity = getWeatherCity(s);
     const wTempHtml = (wData && typeof wData.temp === 'number' && !isNaN(wData.temp))
-      ? `<div style="font-size: 0.76rem; color: ${s.weather_alert ? '#fca5a5' : 'var(--text-muted)'}; margin-top: 2px;">${wData.temp.toFixed(1)}ºC · ${escapeHtml(wData.condition || 'OK')}</div>`
+      ? `<div style="font-size: 0.76rem; color: ${s.weather_alert ? '#fca5a5' : 'var(--text-muted)'}; margin-top: 2px;">${formatTemp(wData.temp)}ºC · ${escapeHtml(wData.condition || 'OK')}</div>`
       : '';
     const alertBadge = s.weather_alert
       ? `<div><span class="alert-pill">${weatherIconFor(s.weather_alert)} Alerta: ${escapeHtml(s.weather_alert.reason)}</span></div>`
@@ -1954,7 +1987,7 @@ function renderStationsTable() {
         <td>${weatherCellHtml}</td>
         <td>${regBadge}</td>
         <td>
-          <span class="status-badge ${getBadgeClass(s.status)}">${escapeHtml(s.status)}</span>
+          <span class="status-badge ${getStationBadgeClass(s)}">${escapeHtml(s.status)}</span>
           ${engineDetail}
         </td>
         <td>${keyBadge} ${channelBadge}</td>
@@ -1962,7 +1995,7 @@ function renderStationsTable() {
         <td class="font-mono">${Number(s.vol || 0).toFixed(1)} L</td>
         <td>${escapeHtml(s.operator || '—')}</td>
         <td style="white-space: nowrap;">
-          ${s.status === 'DISPONIBLE'
+          ${stationAcceptsWaterings(s)
             ? `<button class="btn btn-start btn-sm" onclick="event.stopPropagation(); sendAction('start', '${escapeHtml(s.id)}')" title="Iniciar riego en ${escapeHtml(s.id)}">▶ Regar</button> `
             : ''}
           <button class="btn btn-warning btn-sm" onclick="event.stopPropagation(); sendAction('revoke_keys', '${escapeHtml(s.id)}')" title="Revocar claves simétricas ante supuesta vulnerabilidad">🔑 Claves</button>
@@ -2106,7 +2139,7 @@ function renderWeatherPanel(stations, weatherAlerts, weatherErrors, weatherFeed,
         const wCity = getWeatherCity(s);
         const hasAlert = Boolean(wInfo);
         const hasReading = Boolean(known && typeof known.temp === 'number' && !isNaN(known.temp));
-        const tempStr = hasReading ? `${known.temp.toFixed(1)} ºC` : 'Sin datos de WM_W';
+        const tempStr = hasReading ? `${formatTemp(known.temp)} ºC` : 'Sin datos de WM_W';
         const condStr = hasReading && known.condition ? known.condition : 'Sin lectura meteorológica';
         const cityHtml = wCity
           ? `<span style="color: var(--accent); font-weight: 700;">${escapeHtml(wCity)}</span>`
@@ -2157,7 +2190,7 @@ function renderWeatherPanel(stations, weatherAlerts, weatherErrors, weatherFeed,
         items.push(`<div class="log-line log-err">⚠️ <strong>[OPENWEATHER - ${escapeHtml(we.city)}]</strong> ${formatWeatherErrorText(we)}</div>`);
       });
       Object.entries(weatherAlerts).forEach(([wsId, w]) => {
-        items.push(`<div class="log-line log-err">🚨 <strong>[ALERTA ACTIVA - ${escapeHtml(wsId)} (${escapeHtml(w.city)})]</strong> ${Number(w.temp).toFixed(1)}ºC (${escapeHtml(w.condition)}) — ${escapeHtml(w.reason)}</div>`);
+        items.push(`<div class="log-line log-err">🚨 <strong>[ALERTA ACTIVA - ${escapeHtml(wsId)} (${escapeHtml(w.city)})]</strong> ${formatTemp(w.temp)}ºC (${escapeHtml(w.condition)}) — ${escapeHtml(w.reason)}</div>`);
       });
       wmAudits.slice().reverse().forEach(a => {
         // Alertas/errores en rojo, "sin datos" en amarillo, restauraciones en verde, el resto neutro
@@ -2417,15 +2450,17 @@ function renderAuditTable() {
 // CONTADORES DE CABECERA (Pills estilo Práctica 1)
 // =========================================================================
 function updateHeaderPills(stations, weatherAlerts, weatherErrors, weatherFeed) {
-  let cAvail = 0, cWater = 0, cLeak = 0, cBlock = 0, cOff = 0;
+  let cAvail = 0, cWater = 0, cLeak = 0, cBlock = 0, cOff = 0, cIncident = 0;
   stations.forEach(s => {
-    if (s.status === "DISPONIBLE") cAvail++;
+    if (hasCryptoIncident(s)) cIncident++;
+    else if (s.status === "DISPONIBLE") cAvail++;
     else if (s.status === "REGANDO") cWater++;
     else if (s.status === "FUGA") cLeak++;
     else if (s.status === "FUERA DE SERVICIO") cBlock++;
     else if (s.status === "DESCONECTADA") cOff++;
   });
   document.getElementById('cnt-available').innerText = cAvail;
+  document.getElementById('cnt-incident').innerText = cIncident;
   document.getElementById('cnt-watering').innerText = cWater;
   document.getElementById('cnt-leak').innerText = cLeak;
   document.getElementById('cnt-blocked').innerText = cBlock;
