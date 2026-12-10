@@ -539,10 +539,29 @@ wm_w_uses_cities_file() {  # el contenedor de WM_W existente se creó con el fic
   docker inspect -f '{{join .Args " "}}' "$(container_of wm-w)" 2>/dev/null | grep -q -- "--cities $WM_W_CITIES_FILE"
 }
 
+current_image_id() { docker images -q --no-trunc "$IMAGE" 2>/dev/null | head -1; }
+
+container_outdated() {  # $1 = componente: 0 si su contenedor se creó con una imagen distinta de la actual
+  # 'docker start' reanuda el contenedor con el código de la imagen con que se CREÓ: tras un 'git pull' y
+  # 'setup' (imagen reconstruida) seguiría ejecutando el código anterior. Sin datos suficientes: no.
+  local img cur
+  img="$(docker inspect -f '{{.Image}}' "$(container_of "$1")" 2>/dev/null)"
+  cur="$(current_image_id)"
+  [ -n "$img" ] && [ -n "$cur" ] && [ "$img" != "$cur" ]
+}
+
 start_component() {  # devuelve 0 si queda en marcha; los errores se acumulan en ERRORS
   local comp="$1" name state id port
   name="$(container_of "$comp")"
   state="$(state_of "$comp")"
+  # Detenido y creado con una imagen anterior: se recrea con el código actual (sus datos están en data/ o
+  # WM_W/, montados, y se conservan). Si está en marcha no se toca: se avisa ('restart' lo actualiza).
+  if [ "$state" = exited ] || [ "$state" = created ]; then
+    if container_outdated "$comp"; then
+      say "$comp ($name): se creó con una versión anterior del código; se recrea con la imagen actual (datos conservados)."
+      docker rm -f "$name" >/dev/null; state=""
+    fi
+  fi
   if [ "$comp" = "wm-w" ] && [ -n "$state" ] && ! wm_w_uses_cities_file; then
     say "wm-w ($name): se creó con otro fichero de ciudades; se recrea una vez para usar WM_W/$WM_W_CITIES_FILE."
     docker rm -f "$name" >/dev/null; state=""
@@ -554,7 +573,10 @@ start_component() {  # devuelve 0 si queda en marcha; los errores se acumulan en
     docker rm -f "$name" >/dev/null; state=""
   fi
   case "$state" in
-    running)   say "$comp ($name): ya en marcha, no se duplica." ;;
+    running)   say "$comp ($name): ya en marcha, no se duplica."
+               if container_outdated "$comp"; then
+                 add_error "$comp ($name) ejecuta una versión ANTERIOR del código (contenedor creado antes de actualizar la imagen). Actualícelo con: ./deploy/lab.sh $(pc_of "$comp") restart $comp"
+               fi ;;
     exited|created)
       if docker start "$name" >/dev/null; then say "$comp ($name): reanudado (mismo contenedor y mismos datos)."
       else add_error "$comp: no se pudo reanudar (docker start $name)"; return 1; fi ;;
@@ -808,13 +830,14 @@ print_plan() {
 
 cmd_status() {  # estado del contenedor, autenticación/enlace/entregas y, si algo falla, su último aviso
   local pc="$1"; shift
-  local comps c name state detail last bad=0 ok st ow
+  local comps c name state detail last bad=0 ok st ow old_code
   if [ $# -gt 0 ]; then comps="$(expand_components "$pc" "$@")" || exit 1; else comps="$(components_of "$pc")"; fi
   printf "%-8s %-16s %-26s %s\n" "COMPON." "CONTENEDOR" "ESTADO" "DETALLE"
   for c in $comps; do
     name="$(container_of "$c")"
     state="$(docker ps -a --filter "name=^${name}\$" --format '{{.Status}}')"
-    detail=""; ok=1
+    detail=""; ok=1; old_code=0
+    if [ "$(state_of "$c")" = "running" ] && container_outdated "$c"; then old_code=1; fi
     if [ "$(state_of "$c")" = "running" ]; then
       case "$c" in
         wm-w)  detail="$(wm_w_delivery)"; wm_w_all_delivered || ok=0
@@ -828,6 +851,9 @@ cmd_status() {  # estado del contenedor, autenticación/enlace/entregas y, si al
                esac ;;
         *-e)   if engine_linked "$c"; then detail="enlazado con su Monitor"; else detail="SIN enlace con su Monitor"; ok=0; fi ;;
       esac
+      if [ "$old_code" = 1 ]; then
+        detail="CÓDIGO ANTERIOR (actualizar: ./deploy/lab.sh $pc restart $c) | $detail"; ok=0
+      fi
       # El último aviso solo se muestra si el componente NO está bien (un aviso antiguo ya superado confunde)
       if [ "$ok" = 0 ] || [[ "$c" == fo* ]]; then
         last="$(logs_since_start "$c" | grep -E "ERROR|AVERIADA|RECHAZ|DENEG|REVOC|no accesible|Imposible conectar|FALLO|KAFKA\] (Aviso|Esperando)" | tail -1 | cut -c1-120)"

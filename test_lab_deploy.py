@@ -82,7 +82,7 @@ cmd = args[0]
 if cmd == "info" or cmd == "build" or cmd == "kill":
     sys.exit(0)
 if cmd == "images":
-    print("sha256:fake"); sys.exit(0)
+    print(os.environ.get("FAKE_IMAGE_ID", "sha256:fake")); sys.exit(0)
 if cmd == "inspect":
     fmt = args[args.index("-f") + 1] if "-f" in args else ""
     name = args[-1]
@@ -93,6 +93,7 @@ if cmd == "inspect":
     elif ".State.StartedAt" in fmt: print(c["started"])
     elif ".Config.Env" in fmt: print("\n".join(f"{k}={v}" for k, v in c["env"].items()))
     elif ".Args" in fmt: print(" ".join(c["args"][2:]))
+    elif ".Image" in fmt: print(c.get("image", ""))
     sys.exit(0)
 if cmd == "ps":
     filters = [args[i + 1] for i, a in enumerate(args) if a == "--filter"]
@@ -147,7 +148,8 @@ image = args[i]; rest = args[i + 1:]
 if detached and name:
     if name in s:
         print(f"conflicto: {name} ya existe", file=sys.stderr); sys.exit(125)
-    c = {"status": "running", "env": env, "args": rest, "started": str(time.time()), "logs": ""}
+    c = {"status": "running", "env": env, "args": rest, "started": str(time.time()), "logs": "",
+         "image": os.environ.get("FAKE_IMAGE_ID", "sha256:fake")}
     s[name] = c; c["logs"] = behaviour(name, c); save(s); sys.exit(0)
 # ayudantes efímeros (--rm): comprobaciones de red simuladas (FAKE_NET) o ejecución real del script
 net = json.loads(os.environ.get("FAKE_NET", "{}"))
@@ -233,7 +235,7 @@ class LabEnv:
                  FAKE_BEHAVIOUR=json.dumps(self.behaviour), FAKE_STATIONS=json.dumps(self.stations),
                  MONITOR_AUTH_WAIT="2", WM_W_WAIT="2", OPERATIONAL_WAIT="1")
         for k in ("WM_WEATHER_TOKEN", "OPENWEATHER_API_KEY", "WM_CREDS_DIR", "WM_LAB_STATE_DIR",
-                  "WM_RECOVERY_PASSPHRASE", "FAKE_WEATHER_AUTH"):
+                  "WM_RECOVERY_PASSPHRASE", "FAKE_WEATHER_AUTH", "FAKE_IMAGE_ID"):
             e.pop(k, None)
         e.update(extra)
         return e
@@ -667,6 +669,47 @@ class Pc2RecoveryTests(tlc.RegistryTestBase):
         for ws in os.listdir(self.creds_dir()) if os.path.isdir(self.creds_dir()) else []:
             with open(os.path.join(self.creds_dir(), ws)) as f:
                 self.assertNotIn(f.read().strip(), text)
+
+    def test_16_containers_from_an_older_image_are_updated(self):
+        """Tras 'git pull' + 'setup' (imagen reconstruida), 'up' no debe reanudar contenedores con el código
+        anterior: los detenidos se recrean (datos conservados); los que están en marcha no se tocan pero se
+        avisa (INCOMPLETO) y 'restart' los actualiza."""
+        L = self.L
+        self.assertEqual(L.lab("setup", "pc2", WM_RECOVERY_PASSPHRASE=PHRASE).returncode, 0)
+        r = L.lab("pc2", "up", "--ws", "2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual({c["image"] for c in L.containers().values()}, {"sha256:fake"})
+        self.assertEqual(L.lab("pc2", "stop", "ws02").returncode, 0)
+        NEW = "sha256:nueva"
+        # 'up' con la imagen nueva: WS-02 (detenida) se recrea; WS-01 (en marcha) no se toca pero se avisa
+        r = L.lab("pc2", "up", "--ws", "2", FAKE_IMAGE_ID=NEW)
+        out = r.stdout + r.stderr
+        st = L.containers()
+        self.assertEqual((st["wm_ws02_m"]["image"], st["wm_ws02_e"]["image"]), (NEW, NEW), out)
+        self.assertIn("ws02-m (wm_ws02_m): se creó con una versión anterior del código; se recrea", out)
+        self.assertEqual(st["wm_ws01_m"]["image"], "sha256:fake", "en marcha: no se reinicia sin pedirlo")
+        self.assertNotEqual(r.returncode, 0, "con código anterior en marcha el despliegue no está completo")
+        self.assertIn("ws01-m (wm_ws01_m) ejecuta una versión ANTERIOR del código", out)
+        self.assertIn("./deploy/lab.sh pc2 restart ws01-m", out)
+        s = L.lab("pc2", "status", FAKE_IMAGE_ID=NEW)
+        self.assertNotEqual(s.returncode, 0)
+        self.assertIn("CÓDIGO ANTERIOR (actualizar: ./deploy/lab.sh pc2 restart ws01-m)", s.stdout)
+        self.assertNotIn("CÓDIGO ANTERIOR (actualizar: ./deploy/lab.sh pc2 restart ws02-m)", s.stdout)
+        # 'restart' actualiza WS-01; las credenciales (data/) se conservan
+        cred = os.path.join(self.creds_dir(), "WS-01.cred")
+        with open(cred) as f:
+            before = f.read()
+        r = L.lab("pc2", "restart", "ws01", FAKE_IMAGE_ID=NEW)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        st = L.containers()
+        self.assertEqual((st["wm_ws01_m"]["image"], st["wm_ws01_e"]["image"]), (NEW, NEW))
+        with open(cred) as f:
+            self.assertEqual(f.read(), before, "la credencial se conserva al recrear")
+        s = L.lab("pc2", "status", FAKE_IMAGE_ID=NEW)
+        self.assertEqual(s.returncode, 0, s.stdout)
+        self.assertNotIn("CÓDIGO ANTERIOR", s.stdout)
+        print("  -> TEST 16 SUPERADO: contenedores de una imagen anterior: detenidos se recrean, en marcha se avisa "
+              "y 'restart' los actualiza; datos conservados.")
 
     def test_10_clean_pc_setup_recovers_then_up_is_operational_and_stop_needs_no_backup(self):
         L = self.L

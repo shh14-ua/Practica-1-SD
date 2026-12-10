@@ -19,7 +19,7 @@ import socket
 import sys
 import threading
 import time
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
@@ -54,6 +54,8 @@ class FieldOperator:
         self.stations_status: List[Dict[str, Any]] = []
         self.last_central_status_ts: float = 0.0
         self.seen_summary_tx_ids = set()
+        self.duplicate_id = False
+        self._unassigned_since: Optional[float] = None
 
         self.producer = make_producer(self.kafka_bootstrap)
         # IP de este equipo, declarada en cada petición para la auditoría de Central
@@ -75,71 +77,104 @@ class FieldOperator:
     # --------------------------------------------------------------------------
     # ESCUCHA DE MENSAJES Y TELEMETRÍA DESDE KAFKA
     # --------------------------------------------------------------------------
+    # Sin partición asignada durante este tiempo => otro FO con el MISMO identificador está consumiendo
+    # (cada operario tiene su grupo de Kafka y los tópicos tienen una partición: solo uno de ellos recibe)
+    DUPLICATE_GRACE = 15.0
+
+    def _check_assignment(self):
+        """Avisa (una vez por episodio) si Kafka no asigna partición a este FO: otro proceso con el mismo
+        ID de operario (p. ej. en otro PC) recibe en su lugar el estado y las respuestas de Central."""
+        try:
+            assigned = bool(self.consumer.assignment())
+        except Exception:
+            return
+        now = time.time()
+        if assigned:
+            self._unassigned_since = None
+            if self.duplicate_id:
+                self.duplicate_id = False
+                self.log("Kafka vuelve a entregar a este FO su estado y sus respuestas (el otro FO con el "
+                         f"mismo identificador {self.op_id} ya no está activo).")
+            return
+        if self._unassigned_since is None:
+            self._unassigned_since = now
+        elif not self.duplicate_id and now - self._unassigned_since >= self.DUPLICATE_GRACE:
+            self.duplicate_id = True
+            print(f"\033[91;1m[{self.op_id}] AVISO: otro operario con el MISMO identificador {self.op_id} está "
+                  f"conectado a Kafka (probablemente en otro PC). Kafka le entrega a él el estado de las "
+                  f"estaciones y las respuestas de Central, y este FO no recibirá nada mientras el otro siga "
+                  f"activo. Detenga el otro FO o arranque este con otro identificador.\033[0m", flush=True)
+
     def listen_kafka(self):
         while self.running:
             try:
-                #recibe los mensajes de kafka
-                for msg in self.consumer:
-                    if not self.running:
-                        break
-                    topic = msg.topic
-                    val = msg.value
-                    if val is None:
-                        continue
-
-                    # Estado global de estaciones
-                    if topic == TOPIC_STATUS:
-                        if isinstance(val, list):
-                            self.stations_status = val
-                            self.last_central_status_ts = time.time()
-                        continue
-
-                    if not isinstance(val, dict):
-                        continue
-
-                    # comprueba que el mensaje está dirigido a este operario
-                    target_op = str(val.get("op", "")).strip().upper()
-                    if target_op != self.op_id:
-                        continue
-
-                    self.last_central_status_ts = time.time()
-                    self.central_ack_event.set()
-
-                    msg_type = val.get("type")
-                    ws_id = val.get("ws")
-                    text = val.get("msg", "")
-
-                    if msg_type == "STEP":
-                        print(f"\033[96m[{ws_id}] -> {text}\033[0m", flush=True)
-
-                    elif msg_type == "AUTH":
-                        print(f"\033[92;1m[{ws_id}] -> {text}\033[0m", flush=True)
-
-                    elif msg_type == "DENY":
-                        print(f"\033[91;1m[{ws_id}] -> {text}\033[0m", flush=True)
-                        self.last_service_result = "DENIED"
-                        self.service_done_event.set()
-
-                    elif msg_type == "TELEMETRY":
-                        flow = val.get("flow", 0.0)
-                        vol = val.get("vol", 0.0)
-                        print(f"   [{ws_id}] Telemetría en directo: {flow:.1f} L/min | Acumulado: {vol:.2f} L", flush=True)
-
-                    elif msg_type == "SUMMARY":
-                        tx_id = val.get("transaction_id")
-                        if tx_id:
-                            if tx_id in self.seen_summary_tx_ids:
-                                continue
-                            self.seen_summary_tx_ids.add(tx_id)
-                        print(f"\n\033[93;1m==================================================================")
-                        print(f" RESUMEN DEL SERVICIO [{ws_id}]:\n {text}")
-                        print(f"==================================================================\033[0m\n", flush=True)
-                        self.last_service_result = "FINISHED"
-                        self.service_done_event.set()
+                batches = self.consumer.poll(timeout_ms=1000)
+                self._check_assignment()
+                for records in batches.values():
+                    for msg in records:
+                        if not self.running:
+                            return
+                        self._handle_message(msg)
             except Exception as exc:
                 if self.running:
                     print(f"[KAFKA] Aviso en consumidor de {self.op_id}: {exc}. Reintentando...", file=sys.stderr, flush=True)
                     time.sleep(1.0)
+
+    def _handle_message(self, msg):
+        topic = msg.topic
+        val = msg.value
+        if val is None:
+            return
+
+        # Estado global de estaciones
+        if topic == TOPIC_STATUS:
+            if isinstance(val, list):
+                self.stations_status = val
+                self.last_central_status_ts = time.time()
+            return
+
+        if not isinstance(val, dict):
+            return
+
+        # comprueba que el mensaje está dirigido a este operario
+        target_op = str(val.get("op", "")).strip().upper()
+        if target_op != self.op_id:
+            return
+
+        self.last_central_status_ts = time.time()
+        self.central_ack_event.set()
+
+        msg_type = val.get("type")
+        ws_id = val.get("ws")
+        text = val.get("msg", "")
+
+        if msg_type == "STEP":
+            print(f"\033[96m[{ws_id}] -> {text}\033[0m", flush=True)
+
+        elif msg_type == "AUTH":
+            print(f"\033[92;1m[{ws_id}] -> {text}\033[0m", flush=True)
+
+        elif msg_type == "DENY":
+            print(f"\033[91;1m[{ws_id}] -> {text}\033[0m", flush=True)
+            self.last_service_result = "DENIED"
+            self.service_done_event.set()
+
+        elif msg_type == "TELEMETRY":
+            flow = val.get("flow", 0.0)
+            vol = val.get("vol", 0.0)
+            print(f"   [{ws_id}] Telemetría en directo: {flow:.1f} L/min | Acumulado: {vol:.2f} L", flush=True)
+
+        elif msg_type == "SUMMARY":
+            tx_id = val.get("transaction_id")
+            if tx_id:
+                if tx_id in self.seen_summary_tx_ids:
+                    return
+                self.seen_summary_tx_ids.add(tx_id)
+            print(f"\n\033[93;1m==================================================================")
+            print(f" RESUMEN DEL SERVICIO [{ws_id}]:\n {text}")
+            print(f"==================================================================\033[0m\n", flush=True)
+            self.last_service_result = "FINISHED"
+            self.service_done_event.set()
 
     # --------------------------------------------------------------------------
     # SOLICITUDES DE RIEGO
@@ -231,6 +266,9 @@ class FieldOperator:
         print("=" * 70)
         if not self.stations_status:
             print("  (Aún no se ha recibido información de estado desde CENTRAL)")
+            if self.duplicate_id:
+                print(f"  \033[91;1m[AVISO] Otro FO con el identificador {self.op_id} recibe los mensajes en su "
+                      f"lugar (ver aviso anterior).\033[0m")
         else:
             if self.last_central_status_ts and (time.time() - self.last_central_status_ts > 8.0):
                 print("  \033[91;1m[AVISO] Imposible conectar con WM_Central (datos en caché sin actualizar)\033[0m")

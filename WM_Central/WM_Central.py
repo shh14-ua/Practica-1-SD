@@ -1023,14 +1023,21 @@ class WMCentral:
 
                 # Solo auditar y emitir orden de parada al activarse la alerta o si cambió la razón/ciudad
                 if not was_alert or (prev_alert_entry and prev_alert_entry.get("reason") != reason):
+                    # Con un riego en curso (de un FO o manual) la WS no pasa todavía a Fuera de Servicio:
+                    # el riego termina con normalidad y después queda bloqueada (enunciado, WM_W)
+                    in_progress = (self.stations.get(clean_id) or {}).get("status") == STATUS_WATERING
+                    effect = ("Riego en curso: terminará con normalidad y después la estación pasará a Fuera de "
+                              "Servicio." if in_progress else "Pasando a Fuera de Servicio.")
                     self.audit_event(
                         entity=clean_id,
                         source_ip=source_ip or "WM_W",
                         action="WEATHER_ALERT",
                         description=f"Alerta climática en {city} ({temp:.1f}ºC, {cond}): {reason}",
-                        details="Orden de parada enviada. Estación quedará fuera de servicio."
+                        details="Orden de parada enviada. " + (
+                            "El riego en curso terminará con normalidad; después, fuera de servicio."
+                            if in_progress else "Estación quedará fuera de servicio.")
                     )
-                    self.log(f"ALERTA METEOROLÓGICA [{clean_id} - {city}]: {reason}. Pasando a Fuera de Servicio.", ws_id=clean_id)
+                    self.log(f"ALERTA METEOROLÓGICA [{clean_id} - {city}]: {reason}. {effect}", ws_id=clean_id)
 
                 st = self.stations.get(clean_id)
                 if st:

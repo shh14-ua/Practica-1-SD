@@ -331,6 +331,30 @@ class FakeKafkaConsumer:
             for key, offset in self.read_offsets.items():
                 self.broker.group_offsets[key] = offset
 
+    def assignment(self):
+        """Como KafkaConsumer.assignment(): en el broker simulado cada consumidor tiene sus tópicos."""
+        return set(self.topics) if self.active else set()
+
+    def poll(self, timeout_ms: int = 0, max_records: int = 500):
+        """Como KafkaConsumer.poll(): {tópico: [mensajes]} disponibles, esperando como mucho timeout_ms."""
+        end = time.time() + timeout_ms / 1000.0
+        while True:
+            out = {}
+            with self.broker.lock:
+                for t in self.topics:
+                    key = (self.group_id, t)
+                    msgs = self.broker.topics.get(t, [])
+                    idx = self.read_offsets.get(key, self.broker.group_offsets.get(key, 0))
+                    if idx < len(msgs):
+                        take = msgs[idx: idx + max_records]
+                        self.read_offsets[key] = idx + len(take)
+                        if self.enable_auto_commit:
+                            self.broker.group_offsets[key] = idx + len(take)
+                        out[t] = [FakeKafkaMessage(t, v) for v in take]
+            if out or not self.active or time.time() >= end:
+                return out
+            time.sleep(0.02)
+
     def __iter__(self):
         while self.active:
             msg_to_yield = None

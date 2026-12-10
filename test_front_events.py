@@ -102,6 +102,8 @@ LOG_CASES = [
     ("API_Central CAÍDA de forma inesperada (OSError: x). El núcleo de Central y los riegos continúan; "
      "se intentará relanzar.", "", "err"),
     ("ALERTA METEOROLÓGICA [WS-01 - Madrid]: Temperatura 3.0ºC < 5ºC. Pasando a Fuera de Servicio.", "", "err"),
+    ("ALERTA METEOROLÓGICA [WS-05 - Seville]: Temperatura de congelación (-6.0ºC). Riego en curso: terminará "
+     "con normalidad y después la estación pasará a Fuera de Servicio.", "", "err"),
     ("Claves REVOCADAS para estación WS-01. Estado: FUERA DE SERVICIO.", "", "err"),
     ("-> Operario FO-01: Fuga detectada: RIEGO INTERRUMPIDO INMEDIATAMENTE", "", "err"),
     ("-> Operario FO-01: DENEGADO: El Engine no confirmó el inicio del riego en 10 segundos", "", "err"),
