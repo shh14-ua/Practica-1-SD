@@ -50,7 +50,24 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 AVAILABLE, WATERING, OUT_OF_SERVICE = "DISPONIBLE", "REGANDO", "FUERA DE SERVICIO"
 
 C_RESET, C_BOLD = "\033[0m", "\033[1m"
-C_STEP, C_OK, C_BAD, C_WEATHER, C_INFO = "\033[95;1m", "\033[92m", "\033[91;1m", "\033[94;1m", "\033[90m"
+
+
+def _color(rgb: tuple, ansi: int) -> str:
+    """Color claro y en negrita, legible sobre el fondo morado de Ubuntu y sobre fondos oscuros. Con una
+    terminal de 24 bits (COLORTERM=truecolor, p. ej. la de Ubuntu) se usa un tono RGB claro fijo, que no
+    depende de la paleta; en otra terminal, el color brillante estándar (90-97)."""
+    if os.getenv("COLORTERM", "").lower() in ("truecolor", "24bit"):
+        return "\033[1;38;2;{};{};{}m".format(*rgb)
+    return f"\033[1;{ansi}m"
+
+
+C_NORMAL = _color((255, 255, 255), 97)   # blanco brillante: mensajes normales e información general
+C_INFO = _color((95, 245, 255), 96)      # cian brillante: cambios de estado y mensajes informativos
+C_OK = _color((95, 255, 135), 92)        # verde brillante: riegos autorizados, finalizaciones, recuperaciones
+C_WARN = _color((255, 228, 94), 93)      # amarillo brillante: avisos
+C_WEATHER = C_WARN                       # amarillo brillante: alertas meteorológicas
+C_BAD = _color((255, 112, 112), 91)      # rojo brillante: errores, rechazos, fuera de servicio
+C_STEP = _color((255, 128, 255), 95)     # magenta brillante: títulos de las escenas
 
 
 class DemoError(Exception):
@@ -238,7 +255,7 @@ class Observer:
             audits = api_get(self.base, "/api/audit")
         except Exception:
             if self.api_ok and announce:
-                out("AVISO: API_Central no responde; se sigue intentando...", C_BAD)
+                out("AVISO: API_Central no responde; se sigue intentando...", C_WARN)
             self.api_ok = False
             return
         if not self.api_ok and announce:
@@ -265,18 +282,23 @@ class Observer:
                 extra = f" (operario {after.get('operator')})" if after.get("status") == WATERING else ""
                 if before.get("status") == WATERING:
                     extra = f" — riego de {before.get('operator')} terminado ({after.get('vol', 0) or 0:.2f} L)"
-                out(f"   {ws}: {before.get('status')} -> {C_BOLD}{after.get('status')}{C_RESET}{extra}", C_INFO)
+                color = (C_BAD if after.get("status") == OUT_OF_SERVICE else
+                         C_OK if after.get("status") == AVAILABLE else C_INFO)
+                out(f"   {ws}: {before.get('status')} -> {C_BOLD}{after.get('status')}{C_RESET}{color}{extra}", color)
             if bool(before.get("weather_alert")) != bool(after.get("weather_alert")):
                 if after.get("weather_alert"):
                     out(f"   {ws}: Central registra ALERTA CLIMÁTICA ({after['weather_alert'].get('reason')})", C_WEATHER)
                 else:
-                    out(f"   {ws}: Central cancela la alerta climática", C_WEATHER)
+                    out(f"   {ws}: Central cancela la alerta climática", C_OK)
             if before.get("available_for_watering") != after.get("available_for_watering"):
                 out(f"   {ws}: {'ADMITE' if after.get('available_for_watering') else 'NO admite'} nuevos riegos", C_INFO)
         for a in fresh:
             if a.get("action") in self.AUDIT_ACTIONS and (
                     a.get("entity") in self.stations or any(ws in str(a.get("description")) for ws in self.stations)):
-                color = C_BAD if "DENEGADA" in str(a.get("description")) else C_INFO
+                desc = str(a.get("description"))
+                color = (C_BAD if "DENEGADA" in desc or a.get("action") == "WATERING_TIMEOUT" else
+                         C_OK if "AUTORIZADA" in desc or a.get("action") == "WEATHER_NORMAL" else
+                         C_WEATHER if a.get("action") == "WEATHER_ALERT" else C_INFO)
                 out(f"   Central (auditoría): {a.get('description')}", color)
 
     def start(self):
@@ -432,7 +454,7 @@ class Demo:
         if simulated:
             keep = [ws for ws in self.ws if ws not in simulated]
             out(f"WM_W ya tiene una simulación manual previa en {', '.join(sorted(simulated))}: "
-                f"no se usará (el script no deshace cambios ajenos).", C_BAD)
+                f"no se usará (el script no deshace cambios ajenos).", C_WARN)
             self.ws = keep + sorted(simulated)  # las simuladas solo se usan para riegos, nunca para el clima
             if len(keep) < 2:
                 raise DemoError("se necesitan 2 estaciones sin simulación manual previa en WM_W "
@@ -452,7 +474,7 @@ class Demo:
             out(f"{fo} -> {ws}: se omite (la estación no admite riegos ahora: {st.get('status')})", C_INFO)
             return False
         kind = "solicitud que DEBE SER RECHAZADA" if expect_deny else "solicitud de riego"
-        out(f"{C_BOLD}{fo}{C_RESET}{C_STEP} pide riego en {C_BOLD}{ws}{C_RESET}{C_STEP} durante {secs} s ({kind})", C_STEP)
+        out(f"{C_BOLD}{fo}{C_RESET}{C_NORMAL} pide riego en {C_BOLD}{ws}{C_RESET}{C_NORMAL} durante {secs} s ({kind})", C_NORMAL)
         since = time.time()
         if not menu_command(self.fo_container(fo), f"r {ws} {secs}",
                             rf"Enviando solicitud de riego para {re.escape(ws)} \({secs} s\)"):
@@ -465,16 +487,16 @@ class Demo:
         denied = "DENEGADA" in str(audit.get("description"))
         if expect_deny:
             if denied:
-                out(f"RECHAZADA como se esperaba: {audit.get('details')}", C_OK)
+                out(f"RECHAZADA como se esperaba: {audit.get('details')}", C_BAD)
             else:
-                out(f"AVISO: Central la autorizó (se esperaba un rechazo)", C_BAD)
+                out(f"AVISO: Central la autorizó (se esperaba un rechazo)", C_WARN)
             return denied
         if denied:
             out(f"Central DENEGÓ la solicitud: {audit.get('details')}", C_BAD)
             return False
         if wait_start and not self.observer.wait_for(
                 ws, lambda s: s.get("status") == WATERING and s.get("operator") == fo, timeout=15):
-            out(f"AVISO: {ws} no llegó a empezar a regar (el Engine no confirmó)", C_BAD)
+            out(f"AVISO: {ws} no llegó a empezar a regar (el Engine no confirmó)", C_WARN)
             return False
         return True
 
@@ -540,7 +562,7 @@ class Demo:
         out(f"{A} sigue REGANDO: el riego en curso termina con normalidad", C_INFO)
         if not self.observer.wait_for(A, lambda s: s.get("status") == OUT_OF_SERVICE, timeout=30 + 30):
             raise DemoError(f"{A} no pasó a FUERA DE SERVICIO tras el riego")
-        out(f"{A} ha terminado su riego y está FUERA DE SERVICIO por la helada", C_WEATHER)
+        out(f"{A} ha terminado su riego y está FUERA DE SERVICIO por la helada", C_BAD)
         self.sleep(4)
         self.request(f2, A, 10, expect_deny=True)
         self.sleep(self.pause, f"{A} sigue fuera de servicio")
@@ -562,7 +584,7 @@ class Demo:
         if not self.observer.wait_for(B, lambda s: s.get("status") == OUT_OF_SERVICE, timeout=15):
             raise DemoError(f"{B} no pasó a FUERA DE SERVICIO por la lluvia")
         out(f"{B} FUERA DE SERVICIO por lluvia" + (f"; {C} sigue regando con normalidad" if C in started else ""),
-            C_WEATHER)
+            C_BAD)
         self.sleep(4)
         self.request(f3, B, 15, expect_deny=True)
         self.sleep(self.pause, f"{B} sigue fuera de servicio")
@@ -630,7 +652,7 @@ class Demo:
             info = s.get("weather_info") or {}
             if s.get("weather_alert"):
                 out(f"{ws}: sin simulación. El clima REAL de {info.get('city')} tiene alerta "
-                    f"({s['weather_alert'].get('reason')}): no la ha creado este script.", C_BAD)
+                    f"({s['weather_alert'].get('reason')}): no la ha creado este script.", C_WARN)
             else:
                 out(f"{ws}: sin simulación; clima real de {info.get('city', self.cities.get(ws))}, estado {s.get('status')}", C_OK)
 
@@ -697,7 +719,7 @@ def main() -> int:
         f1, f2, f3 = demo.fo(0), demo.fo(1), demo.fo(2)
         A, B = demo.ws[0], demo.ws[1]
         C = demo.ws[2] if len(demo.ws) > 2 else None
-        print(f"\n{C_BOLD}Plan (duración aproximada: 4-5 minutos):{C_RESET}")
+        print(f"\n{C_STEP}Plan (duración aproximada: 4-5 minutos):{C_RESET}{C_NORMAL}")
         print(f"  2. Simultáneos: {f1}->{A} 20 s, {f2}->{B} 15 s" + (f", {f3}->{C} 10 s" if C else ""))
         print(f"  3. Escalonados (cada 5 s): {f3}->{A} 10 s, {f1}->{B} 15 s" + (f", {f2}->{C} 20 s" if C else ""))
         print(f"  4. {f1}->{A} 30 s" + (f" y {f3}->{C} 20 s" if C else "") +
@@ -706,7 +728,8 @@ def main() -> int:
         print(f"  5. " + (f"{f2}->{C} 20 s; " if C else "") + f"LLUVIA en {B} (r): FUERA DE SERVICIO; {f3}->{B} 15 s "
               f"es RECHAZADA;\n     clima favorable (ok), {B} vuelve a DISPONIBLE y {f3}->{B} 10 s se autoriza")
         print(f"  6. Limpieza: 'c {A} {demo.cities[A]}' y 'c {B} {demo.cities[B]}' en WM_W (vuelven al clima real)")
-        print(f"  Front: http://{conf['central_host']}:{conf['front_port']}   |   Detener: Ctrl-C (restaura el clima)\n")
+        print(f"  Front: http://{conf['central_host']}:{conf['front_port']}   |   Detener: Ctrl-C (restaura el clima)\n{C_RESET}", end="")
+        print()
         if args.dry_run:
             out("--dry-run: no se ha enviado ninguna orden.", C_OK)
             return 0
@@ -723,7 +746,7 @@ def main() -> int:
         if demo is not None:
             demo.stopping.set()
         print(flush=True)
-        out("Interrupción recibida: no se envían más órdenes.", C_BAD)
+        out("Interrupción recibida: no se envían más órdenes.", C_WARN)
     except DemoError as exc:
         out(f"ERROR: {exc}. Se detiene la demostración.", C_BAD)
         failed = True
