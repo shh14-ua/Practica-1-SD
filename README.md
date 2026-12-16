@@ -5,7 +5,7 @@
 
 Sistema distribuido de gestión, supervisión y seguridad del riego en parques y zonas verdes urbanas (SOA). Esta segunda fase (Release 2) amplía el sistema base incorporando:
 1. **API REST propia (API_Central)** expuesta desde el backend y consumida por el módulo Web Front y la oficina meteorológica.
-2. **Nuevo módulo meteorológico (WM_W - Weather Control Office)** que consulta la API externa de OpenWeather cada 4 segundos para suspender riegos en caso de lluvia o heladas (< 0 ºC).
+2. **Nuevo módulo meteorológico (WM_W - Weather Control Office)** que consulta la API externa de OpenWeather cada 4 segundos y, en caso de lluvia o heladas (< 0 ºC), deja la estación fuera de servicio sin admitir nuevos riegos (un riego en curso termina con normalidad).
 3. **Nuevo módulo de registro seguro (WM_Registry)** que gestiona altas, bajas y credenciales de acceso para las estaciones de riego a través de un canal seguro HTTPS/SSL.
 4. **Módulo Web Front (Node.js)** que visualiza el cuadro de monitorización interactivo en tiempo real desde cualquier navegador.
 5. **Tres pilares de seguridad:**
@@ -55,7 +55,7 @@ Sistema distribuido de gestión, supervisión y seguridad del riego en parques y
   Servidor HTTPS sobre puerto `5500` con certificados SSL. Ofrece endpoints REST (`/api/stations`, `/api/verify`) para que las estaciones se den de alta y obtengan de forma segura su credencial de acceso (`CRED-...`). Sin este paso, Central deniega la autenticación. Además, `POST /api/recover` permite recuperar desde un PC nuevo la identidad de una estación ya registrada con la frase de recuperación del equipo (ver *Frase de recuperación del equipo*).
 
 - **Weather Control Office (WM_W):**
-  Supervisa cada 4 segundos el clima de las ciudades de las estaciones conectándose a OpenWeather (`https://api.openweathermap.org/`). Si la temperatura baja de 0 ºC o hay lluvia, notifica a Central vía `API_Central` (`PUT /api/weather/{ws}`; la cancelación, con `DELETE /api/weather/{ws}/alert`). Central detiene el riego suavemente y la pasa a "FUERA DE SERVICIO". Cuando el clima vuelve a ser favorable, notifica la cancelación y la estación se restaura automáticamente. Incluye menú interactivo y fichero `ciudades.json` para cambiar ubicaciones en tiempo real sin reiniciar el sistema (conforme a los requisitos de evaluación). WM_W, Central y el Front muestran las temperaturas con **dos decimales**, así que la misma medición se ve igual en todos ellos. Solo es presentación: WM_W decide la alerta (< 0 ºC) con el valor original de OpenWeather y Central lo guarda sin redondear.
+  Supervisa cada 4 segundos el clima de las ciudades de las estaciones conectándose a OpenWeather (`https://api.openweathermap.org/`). Si la temperatura baja de 0 ºC o hay lluvia, notifica la alerta a Central vía `API_Central` (`PUT /api/weather/{ws}`; la cancelación, con `DELETE /api/weather/{ws}/alert`). Si la estación está regando, el riego en curso **termina con normalidad** (no se interrumpe) y después la estación pasa a "FUERA DE SERVICIO"; si no está regando, pasa en el acto. Mientras dura la alerta, Central deniega los nuevos riegos. Cuando el clima vuelve a ser favorable, WM_W notifica la cancelación, se retira la alerta y la estación recupera el servicio automáticamente, siempre que no exista otro motivo de bloqueo (claves revocadas, bloqueo manual de CENTRAL o Monitor desconectado). Incluye menú interactivo y fichero `ciudades.json` para cambiar ubicaciones en tiempo real sin reiniciar el sistema (conforme a los requisitos de evaluación). WM_W, Central y el Front muestran las temperaturas con **dos decimales**, así que la misma medición se ve igual en todos ellos. Solo es presentación: WM_W decide la alerta (< 0 ºC) con el valor original de OpenWeather y Central lo guarda sin redondear.
 
 - **Front (Node.js Web Dashboard):**
   Servidor Node.js ligero que consume `API_Central` y muestra el cuadro de mandos interactivo:
@@ -68,10 +68,10 @@ Sistema distribuido de gestión, supervisión y seguridad del riego en parques y
   - Histórico de transacciones de riego en SQLite.
 
 - **WM_WS_M (Monitor):**
-  Se conecta a `WM_Registry` vía HTTPS para obtener sus credenciales, se autentica en `WM_Central` por un canal TLS (valida el certificado de Central y su nombre de host) y recibe su clave simétrica única. Cifra simétricamente todas sus comunicaciones con Central. Si Central revoca sus claves, la estación queda FUERA DE SERVICIO y el Monitor no vuelve a autenticarse hasta que se usa la opción de menú `k` (o `a`).
+  Se conecta a `WM_Registry` vía HTTPS para obtener sus credenciales, se autentica en `WM_Central` por un canal TLS (valida el certificado de Central y su nombre de host) y recibe su clave simétrica única. Cifra simétricamente todas sus comunicaciones con Central. Si Central revoca sus claves (`k <WS>` en la consola de Central o botón "Restaurar / Revocar Claves" del Front), la estación queda FUERA DE SERVICIO y el Monitor no vuelve a autenticarse automáticamente. La recuperación se hace con la opción `k` de su menú: renueva la credencial en WM_Registry, se autentica de nuevo y obtiene una clave simétrica nueva; la estación recupera el servicio si no existe otro bloqueo o incidencia (bloqueo manual de CENTRAL o alerta climática). La opción `a` no sirve para recuperarse de una revocación: con la credencial anterior Central la rechaza (`STATUS#REVOKED`).
 
 - **WM_WS_E (Engine):**
-  Simula electroválvula y caudalímetro, recibe la clave simétrica del monitor, ejecuta riegos y publica telemetría. Si recibe orden de parada meteorológica mientras riega, el riego finaliza con normalidad y posteriormente pasa a modo "fuera de servicio".
+  Simula electroválvula y caudalímetro, recibe la clave simétrica del monitor, ejecuta riegos y publica telemetría. Si recibe el aviso de alerta meteorológica de Central (orden `STOP` con motivo `WEATHER_ALERT`) mientras riega, no interrumpe el riego: este finaliza con normalidad y posteriormente la estación pasa a modo "fuera de servicio".
 
 - **WM_FO (Field Operator):**
   Mantiene la funcionalidad de la entrega anterior para solicitar riegos de forma interactiva o por lotes (`operaciones.txt`).
@@ -108,7 +108,9 @@ Practica-1-SD/
 │   ├── lab.sh                  # Despliegue automatizado de los PCs del laboratorio (Docker)
 │   ├── lab.conf                # Configuración pública del laboratorio (IPs de AWS, huellas, cantidades, puertos)
 │   ├── estaciones.conf         # Ubicación y ciudad de WS-01..WS-20
-│   └── lab_check.py            # Comprobaciones previas y descarga verificada de certificados
+│   ├── lab_check.py            # Comprobaciones previas y descarga verificada de certificados
+│   ├── lab_creds.py            # Ayudante de lab.sh: recuperación por frase y copia cifrada de credenciales
+│   └── demo_escenarios.py      # Demostración automática desde el PC 1 (ver «Demostración automática»)
 ├── prompts/                    # Prompts de IA utilizados
 ├── common.py                   # Protocolos de sockets, Kafka y utilidades
 ├── wm_crypto.py                # Criptografía (clave simétrica, Fernet, mensajes Kafka, certificados)
@@ -133,8 +135,10 @@ Practica-1-SD/
 |---|---|---|
 | **AWS · WM-Central** (`56.228.35.30`) | WM_Registry, WM_Central + API_Central, SQLite (`data/central.db`, `data/registry.db`, `data/audit.log`) y Front | `5500` Registry HTTPS · `5000` Central TLS · `8080` API_Central · `3000` Front |
 | **AWS · Broker-Kafka** (`16.171.14.87`, privada `172.31.32.90`) | Kafka 3.8.0 (KRaft, un nodo) | `9092` listener EXTERNAL (PCs) · `19092` listener INTERNAL (Central, dentro de la VPC) |
-| **PC 1 del laboratorio** | WM_W (OpenWeather real) y operarios WM_FO (`FO-01`, `FO-02`) | ninguno |
-| **PC 2 del laboratorio** | Estaciones WM_WS_M + WM_WS_E (`WS-01`, `WS-02`) | ninguno (Monitor ↔ Engine solo por `127.0.0.1`) |
+| **PC 1 del laboratorio** | WM_W (OpenWeather real) y operarios WM_FO (`FO-01`..`FO-NN`) | ninguno |
+| **PC 2 del laboratorio** | Estaciones de riego: un Monitor WM_WS_M y un Engine WM_WS_E por estación (`WS-01`..`WS-NN`) | ninguno (Monitor ↔ Engine solo por `127.0.0.1`) |
+
+La cantidad de operarios y de estaciones no es fija: se elige al arrancar con `deploy/lab.sh` (`./deploy/lab.sh pc1 up --fo N --ws N` y `./deploy/lab.sh pc2 up --ws N`, de 1 a 20 de cada tipo; sin opciones, la última cantidad usada en ese PC y, la primera vez, 2 FO y 2 WS). En nuestras pruebas hemos trabajado habitualmente con 6 estaciones (`WS-01`..`WS-06`), pero es solo un ejemplo: los comandos de este documento usan también 2, 5 u 8 estaciones.
 
 Flujos: WM_W → API_Central (HTTP 8080, `X-Weather-Token`) · WM_FO y WM_WS_E ↔ Kafka (9092, mensajes de las WS cifrados) · WM_WS_M → Registry (HTTPS 5500) y → Central (TLS 5000) · navegador → Front (3000) → API_Central · Central ↔ Kafka (INTERNAL 19092).
 
@@ -200,7 +204,7 @@ Operación en AWS (con `C="sudo docker compose -f docker-compose.yml -f docker-c
 - Panel web: `http://56.228.35.30:3000/` · API: `http://56.228.35.30:8080/api/status`.
 - Security Groups: WM-Central debe admitir `3000`, `5000`, `5500` y `8080`; Broker-Kafka, `9092` (y `19092` solo desde la VPC).
 - **Certificados:** los generan Registry y Central en `data/certs/` con la IP pública en su SAN. Los PCs los descargan y solo los aceptan si su huella SHA-256 coincide con la de `deploy/lab.conf` (`CENTRAL_CERT_SHA256`, `REGISTRY_CERT_SHA256`). Si se regeneran (p. ej. cambia la IP), hay que actualizar esas huellas: `openssl x509 -in data/certs/central_cert.pem -outform der | sha256sum`.
-- La red de la UA (fuera de los laboratorios) bloquea la salida hacia los puertos `3000`, `5000`, `5500` y `9092` de cualquier servidor de Internet: las pruebas desde casa o desde la wifi de la UA pueden fallar aunque AWS funcione. En los PCs del laboratorio se usan estos puertos.
+- **Restricciones de red:** algunas redes, como eduroam u otras redes con restricciones, pueden bloquear las conexiones salientes hacia puertos no estándar como `3000`, `5000`, `5500` o `9092`. En ese caso las pruebas pueden fallar aunque AWS funcione correctamente. El acceso debe comprobarse desde la red concreta que se esté utilizando (`./deploy/lab.sh check pc1|pc2` clasifica el fallo como `[TIMEOUT]`); cambiar de red o usar un punto de acceso móvil ayuda a identificar si el problema se debe a estas restricciones. No hace falta modificar los Security Groups de AWS por este motivo.
 
 ---
 
@@ -212,7 +216,7 @@ Con la parte Cloud ya en marcha en AWS, cada PC del laboratorio se prepara y arr
 
 Los PCs del laboratorio se borran al apagarse (repositorio, `.env`, Docker y credenciales). El procedimiento no depende del PC anterior ni de ninguna copia: cada sesión empieza con `git clone` y la **frase de recuperación del equipo** (ver *Frase de recuperación*).
 
-Antes de empezar: los dos PCs necesitan salida a internet hacia AWS por los puertos **9092** (Kafka) y **8080** (API_Central); el PC 2, además, por **5000** (Central TLS) y **5500** (Registry). Algunas redes (por ejemplo, **eduroam**) bloquean esos puertos: las comprobaciones lo indican con `[TIMEOUT]` y, si el puerto 443 sí sale, con el aviso *"la RED de este PC los bloquea"* (ver *Problemas frecuentes*).
+Antes de empezar: los dos PCs necesitan salida a internet hacia AWS por los puertos **9092** (Kafka) y **8080** (API_Central); el PC 2, además, por **5000** (Central TLS) y **5500** (Registry). Algunas redes (por ejemplo, **eduroam**) pueden bloquear esos puertos; compruébelo desde la red que esté utilizando: las comprobaciones lo indican con `[TIMEOUT]` y, si el puerto 443 sí sale, con el aviso *"la RED de este PC los bloquea"* (ver *Problemas frecuentes*).
 
 **Inicio de sesión: PC 1 (WM_W y operarios)**
 ```bash
@@ -361,13 +365,41 @@ Con la parte Cloud en AWS y los dos PCs arrancados como se indica arriba:
 | WS no registrada → denegación de Central | `b` en el menú del Monitor: baja en WM_Registry, sesión con Central cerrada y Engine sin clave (el Front la muestra no registrada). Cualquier autenticación con una credencial no registrada (p. ej. la anterior a la baja) recibe `STATUS#KO#INVALID_CREDENTIAL` y se audita `AUTH_FAILED` (lo comprueba `test_release2.py`, TEST 3). `r` la vuelve a dar de alta |
 | Tokens caducables y renovación | Front (columna token) y `s` del Monitor; el Monitor renueva solo al caducar (`RENEWED` en la auditoría del Registry) |
 | Clave simétrica única por WS, cifrado y error con clave distinta | Opción `x` del Monitor (clave errónea en un extremo): error en Engine, Front y Central; la WS aparece en amarillo en el mapa y en la tabla, y como `NO (cifrado)` en el listado `l` de los FO; `x` otra vez y vuelve a verde |
-| Revocar (restaurar) claves y re-autenticación | Central `k WS-01` (o botón "Restaurar Claves" del Front) → FUERA DE SERVICIO; en el Monitor, opción `k` → nuevas claves y DISPONIBLE |
-| WM_W: lluvia/helada, riego que termina con normalidad, restauración | Menú de WM_W (`./deploy/lab.sh attach wm-w`): `c WS-01 <ciudad con lluvia o bajo 0 ºC>` durante un riego; al volver a una ciudad favorable, la WS se restaura |
+| Revocar (restaurar) claves y re-autenticación | Central `k WS-01` (o botón "Restaurar Claves" del Front) → FUERA DE SERVICIO; en el Monitor, opción `k` → nuevas claves y DISPONIBLE (si no hay otro bloqueo o alerta climática). La opción `a` con la credencial anterior se rechaza (`STATUS#REVOKED`) |
+| WM_W: lluvia/helada, riego que termina con normalidad, restauración | Menú de WM_W (`./deploy/lab.sh attach wm-w`): `c WS-01 <ciudad con lluvia o bajo 0 ºC>` (o la simulación `f WS-01` / `r WS-01`) durante un riego: el riego termina con normalidad, la WS queda FUERA DE SERVICIO y los nuevos riegos se deniegan; al volver a una ciudad favorable (o con `ok WS-01`), se retira la alerta y la WS se restaura. También lo muestra la *Demostración automática* |
 | Auditoría estructurada | Front (eventos) y `GET /api/audit` de API_Central (fecha, IP, acción, descripción); Registry: `--audit 30` |
 | Resiliencia | Detener Front, API_Central, WM_W o WM_Registry: los riegos siguen; al restituirlos se muestran los mensajes de restauración |
 | PC limpio sin copias (identidad estable) | En otro PC: `git clone`, `setup pc2` (frase), `pc2 up --ws N`: mismas WS, mismo historial |
 
 La consola de WM_Registry (`docker attach wm_registry`) lista las estaciones con la credencial **enmascarada** (`l`), porque su salida queda en `docker logs`. La credencial completa de una estación solo se muestra con `c <ID>`, que es una consulta explícita de administración.
+
+### Demostración automática
+
+`deploy/demo_escenarios.py` ejecuta, con un solo comando, una demostración de unos minutos con los componentes ya desplegados (no confundir con `run_demo.sh`, que es una demostración local en una sola máquina):
+- **Riegos de varios operarios** (`FO-01`, `FO-02` y `FO-03`) en distintas estaciones, con duraciones de 10, 15, 20 y 30 s: primero simultáneos y después escalonados.
+- **Helada durante un riego**: la WS termina su riego con normalidad y queda FUERA DE SERVICIO. Otro operario pide un riego en ella y Central lo **rechaza**. Con clima favorable, la WS vuelve a DISPONIBLE.
+- **Lluvia en otra estación**: queda FUERA DE SERVICIO, una solicitud se **rechaza** y, al eliminar la alerta, la WS recupera el servicio y vuelve a regar.
+
+Usa solo las interfaces existentes, sin modificar ni reiniciar ningún componente. Escribe en el menú de cada operario real la orden `r <WS> <seg>` y en el de WM_W `f`, `r`, `ok` y `c`. Lo hace igual que `./deploy/lab.sh attach`, desconectándose con Ctrl-P Ctrl-Q, y comprueba en `docker logs` que el componente confirmó cada orden. Central autoriza o deniega con sus reglas habituales. El script solo **consulta** API_Central (`GET /api/stations` y `GET /api/audit`) para mostrar en la terminal los cambios de estado, los riegos terminados y las solicitudes rechazadas. Para seguirlo, abra el Front (`http://<IP_AWS>:3000`).
+
+**Requisitos previos:**
+- Parte Cloud en marcha en AWS.
+- **PC 1** con WM_W y al menos los operarios `FO-01`..`FO-03`, por ejemplo `./deploy/lab.sh pc1 up --fo 3 --ws 6`.
+- **PC 2** con al menos 2 estaciones DISPONIBLES, conectadas y sin alertas, por ejemplo `./deploy/lab.sh pc2 up --ws 6`.
+- En el PC 1, `python3` y Docker accesibles para el usuario.
+
+**Ejecución** (en el **PC 1**, desde la raíz del repositorio):
+```bash
+python3 deploy/demo_escenarios.py --dry-run   # solo comprobaciones y plan: no envía ninguna orden
+python3 deploy/demo_escenarios.py             # demostración (pide Intro para empezar)
+python3 deploy/demo_escenarios.py --ws WS-01,WS-02,WS-03 --fo FO-01,FO-02,FO-03 --pausa 10
+```
+Antes de empezar comprueba los contenedores (`wm_wm_w`, `wm_fo01`..), API_Central, los operarios registrados, que Central recibe el clima de WM_W y el estado de las estaciones. No usa para el clima ninguna WS que ya tenga una simulación manual previa en WM_W. Mientras se ejecuta, no escriba en los menús de WM_W ni de los FO.
+
+**Detener y restaurar:**
+- **Ctrl-C** (una vez) para la demostración. El script deja de enviar órdenes y quita las simulaciones de clima que él mismo activó (`c <WS> <ciudad>` en WM_W, con la ciudad real del fichero de ciudades de WM_W, `WM_W/ciudades_despliegue.json` por defecto). Los riegos ya autorizados terminan solos con normalidad.
+- **Al terminar normalmente** hace la misma restauración: no deja alertas simuladas pendientes. Si el clima **real** de la ciudad es adverso, la alerta se mantiene, y el script indica que no la ha creado él.
+- Si el script se cierra a la fuerza (p. ej. `kill -9`), una nueva ejecución se niega a empezar hasta ejecutar `python3 deploy/demo_escenarios.py --restaurar`, que quita las simulaciones pendientes.
 
 ### Mecanismo anterior (opcional): copia cifrada de credenciales (`lab.sh creds`)
 
@@ -679,5 +711,5 @@ La suite comprueba automáticamente los 7 aspectos críticos de la Release 2:
 3. **TEST 3:** Autenticación en `WM_Central` con credenciales de Registry y entrega de clave simétrica única. Rechazo ante credencial no registrada.
 4. **TEST 4:** Transmisión de tramas cifradas simétricamente por sockets sin exposición en claro.
 5. **TEST 5:** Revocación de claves por parte de Central ante supuesta vulnerabilidad, puesta en "FUERA DE SERVICIO" y rechazo de tramas con clave revocada.
-6. **TEST 6:** Alerta meteorológica de congelación (< 0 ºC) de `WM_W` vía `API_Central`, parada y posterior restauración al volver el clima favorable.
+6. **TEST 6:** Alerta meteorológica de congelación (< 0 ºC) de `WM_W` vía `API_Central` sobre una estación sin riego en curso: paso a "FUERA DE SERVICIO" y posterior restauración a "DISPONIBLE" al cancelarse la alerta.
 7. **TEST 7:** Comprobación del registro estructurado de auditoría en la base de datos (`audit_log`).
